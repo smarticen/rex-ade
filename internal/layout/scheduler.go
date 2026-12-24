@@ -1,0 +1,519 @@
+package layout
+
+import (
+	"fmt"
+	"github.com/smarticen/rex-ade/internal/state"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/smarticen/rex-ade/internal/config"
+	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/team"
+)
+
+// Scheduler orchestrates Project Sessions, Task Tabs, and Sidebar Pane Slots in Rex.
+type Scheduler struct {
+	Client   rex.Client
+	Paths    config.Paths
+	Registry *config.HarnessRegistry
+}
+
+// OpenProjectResult summarizes the session and local team.md bound to a project.
+type OpenProjectResult struct {
+	Project    config.ProjectRecord
+	Session    rex.Session
+	Created    bool
+	TeamExists bool
+}
+
+// OpenProject ensures a Rex session exists for projectRoot (single-repo or multi-repo workspace).
+// It does NOT require team.md to exist beforehand — the lead agent can author team.md on demand.
+func (s *Scheduler) OpenProject(projectRoot string) (OpenProjectResult, error) {
+	rec, err := s.Paths.RegisterProject(projectRoot)
+	if err != nil {
+		return OpenProjectResult{}, err
+	}
+
+	_, statErr := os.Stat(rec.TeamFile)
+	teamExists := statErr == nil
+
+	registry, err := state.Open(s.Paths.StateDir)
+	if err != nil {
+		return OpenProjectResult{}, err
+	}
+	defer registry.Close()
+	sessions, err := s.Client.ListSessions()
+	if err != nil {
+		return OpenProjectResult{}, err
+	}
+	for _, ses := range sessions {
+		if ses.ID == registry.Sessions[rec.Root] && ses.ID != "" {
+			_ = s.Client.FocusSession(ses.ID)
+			return OpenProjectResult{
+				Project:    rec,
+				Session:    ses,
+				Created:    false,
+				TeamExists: teamExists,
+			}, nil
+		}
+	}
+
+	ses, err := s.Client.CreateSession(rec.SessionLabel, rec.Root)
+	if err != nil {
+		return OpenProjectResult{}, err
+	}
+	if ses.ID == "" {
+		return OpenProjectResult{}, fmt.Errorf("missing Rex session ID")
+	}
+	registry.Sessions[rec.Root] = ses.ID
+	if err := registry.Save(); err != nil {
+		return OpenProjectResult{}, err
+	}
+	_ = s.Client.FocusSession(ses.ID)
+	return OpenProjectResult{
+		Project:    rec,
+		Session:    ses,
+		Created:    true,
+		TeamExists: teamExists,
+	}, nil
+}
+
+// TaskResult describes a newly created task tab and its lead agent block.
+type TaskResult struct {
+	Window      rex.Window
+	LeadBlock   rex.Block
+	LeadCommand []string
+	ContextFile string
+	WorkDir     string
+	WorktreeNew bool
+	ColdStart   bool // true when launched without a pre-existing team.md
+}
+
+// BuildLeadContext produces a minimal (~55-token) pointer appended silently to the lead agent's
+// startup instructions. Supports both existing team.md and cold-start authoring on demand,
+// including discovered multi-repo workspace layout.
+func BuildLeadContext(rec config.ProjectRecord, leadRole, skillFile string, teamExists bool) string {
+	repoInfo := ""
+	if len(rec.Repos) > 1 || (len(rec.Repos) == 1 && rec.Repos[0] != ".") {
+		repoInfo = fmt.Sprintf(" repos=[%s]", strings.Join(rec.Repos, ","))
+	}
+	if teamExists {
+		return fmt.Sprintf(
+			"[rex-ade] role=@%s%s team=%s (exists) skill=%s. Only read team.md and SKILL.md when you need to spawn/message teammates or update team config.",
+			leadRole, repoInfo, rec.TeamFile, skillFile,
+		)
+	}
+	return fmt.Sprintf(
+		"[rex-ade] role=@%s%s team=%s (not created yet) skill=%s. When multi-agent collaboration is needed, read SKILL.md to author team.md for this task and run 'rex-ade team validate'.",
+		leadRole, repoInfo, rec.TeamFile, skillFile,
+	)
+}
+
+func (s *Scheduler) pickDefaultLead() (team.Member, error) {
+	preferred := []string{"codex", "claude", "agy", "dsh", "opencode", "pi"}
+	for _, name := range preferred {
+		if st, err := s.Registry.CheckInstalled(name); err == nil && st.Installed {
+			return team.Member{
+				Name:       "lead",
+				Harness:    st.Harness.Name,
+				Model:      st.Harness.DefaultModel,
+				Reasoning:  st.Harness.DefaultReason,
+				Permission: st.Harness.DefaultPerm,
+				Lifecycle:  "teammate",
+			}, nil
+		}
+	}
+	return team.Member{}, fmt.Errorf("no supported agent CLI installed locally (supported: codex, claude, agy, dsh, opencode, pi)")
+}
+
+// CreateTask creates a new task Tab in the project session, optionally provisions a git worktree,
+// and starts the lead agent with REX_ADE_TEAM_FILE and silent startup context.
+// Works even when team.md does not exist yet (cold-start mode: lead agent can author team.md on demand).
+func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string, useWorktree bool) (TaskResult, error) {
+	registry, err := state.Open(s.Paths.StateDir)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	defer registry.Close()
+	if sessionID == "" || registry.Sessions[rec.Root] != sessionID {
+		return TaskResult{}, fmt.Errorf("unmanaged project session")
+	}
+	taskSlug := config.SanitizeSlug(slug)
+	for _, agent := range registry.Agents {
+		if agent.Session == sessionID && agent.Task == taskSlug && !agent.Released && agent.Lead {
+			if _, err := s.Client.GetBlock(agent.Block); err == nil {
+				return TaskResult{}, fmt.Errorf("task already active")
+			}
+		}
+	}
+	var lead team.Member
+	defaultWT := false
+	teamExists := false
+
+	if _, err := os.Stat(rec.TeamFile); err == nil {
+		tm, err := team.Load(rec.TeamFile)
+		if err != nil {
+			return TaskResult{}, fmt.Errorf("load team.md: %w", err)
+		}
+		if issues := tm.Validate(s.Registry); len(issues) > 0 {
+			return TaskResult{}, fmt.Errorf("invalid team.md: %s", issues[0].String())
+		}
+		lead = tm.Members[tm.Lead]
+		defaultWT = tm.Layout.DefaultWorktree
+		teamExists = true
+	} else {
+		var err error
+		lead, err = s.pickDefaultLead()
+		if err != nil {
+			return TaskResult{}, err
+		}
+	}
+
+	if err := s.Paths.EnsureDirs(); err != nil {
+		return TaskResult{}, err
+	}
+	ctxText := BuildLeadContext(rec, lead.Name, s.Paths.SkillFile, teamExists)
+	ctxFile := filepath.Join(s.Paths.ContextDir, fmt.Sprintf("%s-%s.md", rec.Key, taskSlug))
+	if err := os.WriteFile(ctxFile, []byte(ctxText+"\n"), 0o644); err != nil {
+		return TaskResult{}, err
+	}
+
+	argv, err := s.Registry.BuildCommandWithContext(lead.Harness, lead.Model, lead.Reasoning, lead.Permission, ctxText, ctxFile)
+	if err != nil {
+		return TaskResult{}, err
+	}
+
+	workDir := rec.Root
+	wtCreated := false
+	if useWorktree || defaultWT || lead.Worktree == "isolated" {
+		if len(rec.Repos) != 1 || rec.Repos[0] != "." {
+			return TaskResult{}, fmt.Errorf("task isolation requires a single Git root")
+		}
+		wtPath, err := ensureGitWorktree(rec.Root, taskSlug)
+		if err != nil {
+			return TaskResult{}, err
+		}
+		workDir = wtPath
+		wtCreated = true
+	}
+
+	env := map[string]string{
+		"REX_ADE_ROOT": rec.Root, "REX_ADE_PROJECT": rec.Key,
+		"REX_ADE_TEAM_FILE": rec.TeamFile,
+		"REX_ADE_SKILL":     s.Paths.SkillFile,
+		"REX_ADE_REPOS":     strings.Join(rec.Repos, ","),
+		"REX_ADE_TASK":      taskSlug,
+		"REX_ADE_ROLE":      lead.Name,
+	}
+
+	win, blk, err := s.Client.CreateWindow(sessionID, "task:"+taskSlug, workDir, argv, env)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	if blk.ID == "" || win.ID == "" {
+		return TaskResult{}, fmt.Errorf("missing task IDs")
+	}
+	if err := s.Client.SetBlockLabel(blk.ID, "@"+lead.Name); err != nil {
+		return TaskResult{}, err
+	}
+	registry.Agents[blk.ID] = &state.Agent{Project: rec.Key, Root: rec.Root, Task: taskSlug, Session: sessionID, Window: win.ID, Block: blk.ID, Alias: "@" + lead.Name, Lead: true, Lifecycle: "teammate", Harness: lead.Harness, Phase: "ready", Updated: time.Now().UTC()}
+	if err := registry.Save(); err != nil {
+		return TaskResult{}, err
+	}
+	blk.Label = "@" + lead.Name
+
+	return TaskResult{
+		Window:      win,
+		LeadBlock:   blk,
+		LeadCommand: argv,
+		ContextFile: ctxFile,
+		WorkDir:     workDir,
+		WorktreeNew: wtCreated,
+		ColdStart:   !teamExists,
+	}, nil
+}
+
+// SpawnOptions configures a single member spawn inside a task tab.
+type SpawnOptions struct {
+	Parent, Assignment string
+	SessionID          string
+	WindowID           string
+	WorkDir            string
+	TaskSlug           string
+	Member             string
+	Model              string // optional override
+	Reasoning          string // optional override
+	Permission         string // optional override (readonly|auto|full)
+	Lifecycle          string // optional override
+	Repo               string // optional sub-repo override in multi-repo workspaces
+}
+
+// SpawnResult returns the spawned block and whether an idle/done slot was recycled.
+type SpawnResult struct {
+	Reused   bool
+	Block    rex.Block
+	Command  []string
+	Recycled bool
+}
+
+// SpawnMember launches a team.md member into a sidebar slot (enforcing max_panes by recycling done slots).
+func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (SpawnResult, error) {
+	tm, err := s.currentTeam(rec)
+	if err != nil {
+		return SpawnResult{}, fmt.Errorf("load team.md (%s): %w — author team.md first or run 'rex-ade team init'", rec.TeamFile, err)
+	}
+	name := strings.TrimPrefix(strings.TrimSpace(opts.Member), "@")
+	member, ok := tm.Members[name]
+	if !ok {
+		return SpawnResult{}, fmt.Errorf("member @%s not found in %s", name, rec.TeamFile)
+	}
+
+	model := member.Model
+	if opts.Model != "" {
+		model = opts.Model
+	}
+	reasoning := member.Reasoning
+	if opts.Reasoning != "" {
+		reasoning = opts.Reasoning
+	}
+	permission := member.Permission
+	if opts.Permission != "" {
+		permission = opts.Permission
+	}
+	lifecycle := member.Lifecycle
+	if lifecycle == "" {
+		lifecycle = "teammate"
+	}
+	if opts.Lifecycle != "" {
+		lifecycle = opts.Lifecycle
+	}
+	repo := member.Repo
+	if opts.Repo != "" {
+		repo = opts.Repo
+	}
+
+	argv, err := s.Registry.BuildCommand(member.Harness, model, reasoning, permission)
+	if err != nil {
+		return SpawnResult{}, err
+	}
+
+	if lifecycle != "ephemeral" && lifecycle != "teammate" {
+		return SpawnResult{}, fmt.Errorf("invalid lifecycle")
+	}
+	registry, err := state.Open(s.Paths.StateDir)
+	if err != nil {
+		return SpawnResult{}, err
+	}
+	defer registry.Close()
+	if opts.WindowID == "" || opts.SessionID == "" {
+		return SpawnResult{}, fmt.Errorf("managed task required")
+	}
+	blocks, err := s.Client.ListBlocks(opts.SessionID, opts.WindowID)
+	if err != nil {
+		return SpawnResult{}, err
+	}
+	var lead *state.Agent
+	var workers []rex.Block
+	for _, block := range blocks {
+		agent := registry.Agents[block.ID]
+		if agent == nil || agent.Released {
+			continue
+		}
+		if !agent.Matches(block) || agent.Root != rec.Root || agent.Window != opts.WindowID || agent.Session != opts.SessionID {
+			return SpawnResult{}, fmt.Errorf("agent identity mismatch")
+		}
+		if agent.Lead {
+			lead = agent
+		} else {
+			workers = append(workers, block)
+		}
+	}
+	if lead == nil || (opts.TaskSlug != "" && opts.TaskSlug != lead.Task) {
+		return SpawnResult{}, fmt.Errorf("managed task lead required")
+	}
+	if !lead.Manual && registry.Sessions[rec.Root] != opts.SessionID {
+		return SpawnResult{}, fmt.Errorf("unmanaged session")
+	}
+	if lead.Manual && opts.Assignment == "" {
+		lifecycle = "teammate"
+		for _, block := range blocks {
+			if strings.EqualFold(block.Label, "@"+name) {
+				existing := registry.Agents[block.ID]
+				if !existing.Matches(block) || existing.Lifecycle != "teammate" {
+					return SpawnResult{}, fmt.Errorf("alias in use: %s", block.Label)
+				}
+				return SpawnResult{Block: block, Reused: true}, nil
+			}
+		}
+	}
+	opts.TaskSlug = lead.Task
+	maxPanes := tm.Layout.MaxPanes
+	if maxPanes <= 0 {
+		maxPanes = 3
+	}
+
+	var victim *rex.Block
+	if len(workers) >= maxPanes {
+		for i := range workers {
+			agent := registry.Agents[workers[i].ID]
+			if agent.Lifecycle == "ephemeral" && agent.Phase == "completed" {
+				live, err := s.Client.GetBlock(agent.Block)
+				if err != nil || !agent.Matches(live) {
+					continue
+				}
+				workers[i] = live
+			}
+			if agent.Lifecycle == "ephemeral" && agent.Phase == "completed" && agent.Result != "" && registry.Pending(agent.Block) == nil && !agent.Awaiting && (workers[i].ProgramStatus == rex.StatusDone || workers[i].ProgramStatus == rex.StatusIdle) {
+				victim = &workers[i]
+				break
+			}
+		}
+		if victim == nil {
+			return SpawnResult{}, fmt.Errorf("sidebar slot pool full (%d/%d active workers); wait for a worker to finish or raise layout.max_panes in team.md", len(workers), maxPanes)
+		}
+
+	}
+
+	direction := "right"
+	if len(workers) > 0 {
+		direction = "down"
+	}
+
+	cwd := opts.WorkDir
+	if cwd == "" {
+		cwd = rec.Root
+	}
+	repoRoot := rec.Root
+	if repo != "" && repo != "." {
+		found := false
+		for _, known := range rec.Repos {
+			if repo == known {
+				found = true
+			}
+		}
+		if !found {
+			return SpawnResult{}, fmt.Errorf("unknown repository %q", repo)
+		}
+		repoRoot = filepath.Join(rec.Root, repo)
+		cwd = repoRoot
+	}
+	alias := "@" + name
+	for suffix := 2; ; suffix++ {
+		used := false
+		for _, block := range blocks {
+			if strings.EqualFold(block.Label, alias) {
+				used = true
+				break
+			}
+		}
+		if !used {
+			break
+		}
+		alias = fmt.Sprintf("@%s-%d", name, suffix)
+	}
+	if member.Worktree == "isolated" {
+		cwd, err = ensureGitWorktree(repoRoot, opts.TaskSlug+"-"+config.SanitizeSlug(alias))
+		if err != nil {
+			return SpawnResult{}, err
+		}
+	}
+	if opts.Assignment != "" {
+		if !lead.Manual || lead.Block != opts.Parent || member.Name == tm.Lead {
+			return SpawnResult{}, fmt.Errorf("only the active lead can delegate to a worker")
+		}
+		argv, err = workerCommand(member.Harness, argv, member.Role, opts.Assignment)
+		if err != nil {
+			return SpawnResult{}, err
+		}
+		lifecycle = "ephemeral"
+	} else if lead.Manual {
+		prompt := fmt.Sprintf("You are %s (%s), an equal, persistent peer in this Rex tab. %s coordinates the work. Read %s. Talk directly to any member, share progress and ask questions while working. Never launch subagents or terminate after finishing. ", alias, member.Role, lead.Alias, s.Paths.SkillFile) + peerProtocol
+		path := filepath.Join(s.Paths.ContextDir, rec.Key+"-"+lead.Task+"-"+config.SanitizeSlug(alias)+".md")
+		if name == "reviewer" {
+			prompt += " Review only. Do not modify project files."
+		}
+		if err := os.WriteFile(path, []byte(prompt), 0600); err != nil {
+			return SpawnResult{}, err
+		}
+		argv, err = s.Registry.BuildCommandWithContext(member.Harness, model, reasoning, permission, prompt, path)
+		if err != nil {
+			return SpawnResult{}, err
+		}
+	}
+	if lead.Manual && permission == "collaborate" && opts.Assignment == "" {
+		argv = append(argv, "--add-dir", s.Paths.StateDir)
+	}
+	env := map[string]string{
+		"REX_ADE_ROOT": rec.Root, "REX_ADE_PROJECT": rec.Key, "REX_ADE_TEAM_FILE": rec.TeamFile, "REX_ADE_SKILL": s.Paths.SkillFile, "REX_ADE_REPOS": strings.Join(rec.Repos, ","), "REX_ADE_TASK": opts.TaskSlug,
+		"REX_ADE_ROLE":      strings.TrimPrefix(alias, "@"),
+		"REX_ADE_LIFECYCLE": lifecycle,
+	}
+
+	blk, err := s.Client.SplitBlock(rex.SplitRequest{
+		SessionID: opts.SessionID,
+		WindowID:  opts.WindowID,
+		Direction: direction,
+		Label:     alias,
+		Cwd:       cwd,
+		Command:   argv,
+		Env:       env,
+		Focus:     false,
+	})
+	if err != nil {
+		return SpawnResult{}, err
+	}
+
+	if blk.ID == "" || registry.Agents[blk.ID] != nil {
+		return SpawnResult{}, fmt.Errorf("invalid new pane ID")
+	}
+	registry.Agents[blk.ID] = &state.Agent{Project: rec.Key, Root: rec.Root, Task: lead.Task, Session: opts.SessionID, Window: opts.WindowID, Block: blk.ID, Parent: opts.Parent, Assignment: opts.Assignment, Alias: alias, Lifecycle: lifecycle, Harness: member.Harness, Phase: "ready", Updated: time.Now().UTC()}
+	if opts.Assignment != "" {
+		registry.Agents[blk.ID].Phase = "working"
+	}
+	if err := registry.Save(); err != nil {
+		return SpawnResult{}, err
+	}
+	recycled := false
+	if victim != nil {
+		current, err := s.Client.GetBlock(victim.ID)
+		if err == nil && registry.Agents[victim.ID].Matches(current) && (current.ProgramStatus == rex.StatusIdle || current.ProgramStatus == rex.StatusDone) && s.Client.CloseBlock(victim.ID) == nil {
+			registry.Agents[victim.ID].Released = true
+			recycled = true
+			if err := registry.Save(); err != nil {
+				return SpawnResult{}, err
+			}
+		}
+	}
+	return SpawnResult{
+		Block:    blk,
+		Command:  argv,
+		Recycled: recycled,
+	}, nil
+}
+
+func ensureGitWorktree(repoRoot, slug string) (string, error) {
+	wtDir := filepath.Join(repoRoot, ".worktrees", slug)
+	if _, err := os.Stat(wtDir); err == nil {
+		top, topErr := exec.Command("git", "-C", wtDir, "rev-parse", "--show-toplevel").Output()
+		branch, branchErr := exec.Command("git", "-C", wtDir, "branch", "--show-current").Output()
+		if topErr != nil || branchErr != nil || filepath.Clean(strings.TrimSpace(string(top))) != wtDir || strings.TrimSpace(string(branch)) != "ade/"+slug {
+			return "", fmt.Errorf("invalid existing worktree %s", wtDir)
+		}
+		return wtDir, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
+		return "", err
+	}
+	branch := "ade/" + slug
+	cmd := exec.Command("git", "-C", repoRoot, "worktree", "add", "-b", branch, wtDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		cmd2 := exec.Command("git", "-C", repoRoot, "worktree", "add", wtDir, branch)
+		if out2, err2 := cmd2.CombinedOutput(); err2 != nil {
+			return "", fmt.Errorf("git worktree add failed: %v (%s / %s)", err2, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
+		}
+	}
+	return wtDir, nil
+}

@@ -1,0 +1,164 @@
+package layout
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/smarticen/rex-ade/internal/config"
+	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/team"
+)
+
+func (scheduler *Scheduler) currentTeam(record config.ProjectRecord) (*team.Team, error) {
+	if _, err := os.Stat(record.TeamFile); !os.IsNotExist(err) {
+		return team.Load(record.TeamFile)
+	}
+	defaults, err := team.DefaultTeam(scheduler.Registry)
+	if err != nil {
+		return nil, err
+	}
+	for name, member := range defaults.Members {
+		member.Harness = defaults.Members[defaults.Lead].Harness
+		member.Model = "default"
+		member.Permission = "full"
+		defaults.Members[name] = member
+	}
+	return defaults, nil
+}
+
+func (scheduler *Scheduler) Start(blockID, root string, members []string) ([]rex.Block, error) {
+	if blockID == "" {
+		return nil, fmt.Errorf("run rex-ade start inside a Rex tab")
+	}
+	anchor, err := scheduler.Client.GetBlock(blockID)
+	if err != nil {
+		return nil, err
+	}
+	if anchor.ID != blockID || anchor.SessionID == "" || anchor.WindowID == "" {
+		return nil, fmt.Errorf("cannot identify current Rex tab")
+	}
+	record, err := scheduler.Paths.RegisterProject(root)
+	if err != nil {
+		return nil, err
+	}
+	roster, err := scheduler.currentTeam(record)
+	if err != nil {
+		return nil, err
+	}
+	if issues := roster.Validate(scheduler.Registry); len(issues) > 0 {
+		return nil, fmt.Errorf("invalid team: %s", issues[0].String())
+	}
+	limit := roster.Layout.MaxPanes
+	if limit <= 0 {
+		limit = 3
+	}
+	if len(members) > limit {
+		return nil, fmt.Errorf("select 1 to %d teammates with rex-ade start @role ...", limit)
+	}
+	roles := []string{"@" + roster.Lead}
+	seen := map[string]bool{roster.Lead: true}
+	for _, requested := range members {
+		name := strings.TrimPrefix(requested, "@")
+		if _, ok := roster.Members[name]; !ok || seen[name] {
+			return nil, fmt.Errorf("unknown or duplicate teammate %q", name)
+		}
+		seen[name] = true
+		roles = append(roles, "@"+name)
+	}
+	lead, err := scheduler.startLead(record, anchor, roster, roles)
+	if err != nil {
+		return nil, err
+	}
+	started := []rex.Block{lead.LeadBlock}
+	for _, name := range members {
+		worker, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: anchor.SessionID, WindowID: anchor.WindowID, WorkDir: lead.WorkDir, Member: name})
+		if err != nil {
+			return started, fmt.Errorf("could not start %s: %w", name, err)
+		}
+		started = append(started, worker.Block)
+	}
+	return started, nil
+}
+
+func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Block, roster *team.Team, roles []string) (TaskResult, error) {
+	registry, err := state.Open(scheduler.Paths.StateDir)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	defer registry.Close()
+	blocks, err := scheduler.Client.ListBlocks(anchor.SessionID, anchor.WindowID)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	found := false
+	for _, block := range blocks {
+		if block.ID == anchor.ID {
+			found = true
+		}
+		if agent := registry.Agents[block.ID]; agent != nil && !agent.Released {
+			return TaskResult{}, fmt.Errorf("team already running in this tab")
+		}
+		for _, role := range roles {
+			if strings.EqualFold(role, block.Label) {
+				return TaskResult{}, fmt.Errorf("pane label already in use: %s", role)
+			}
+		}
+	}
+	if !found {
+		return TaskResult{}, fmt.Errorf("original pane left the tab")
+	}
+	lead := roster.Members[roster.Lead]
+	task := config.SanitizeSlug(anchor.WindowID)
+	cwd := record.Root
+	if roster.Layout.DefaultWorktree || lead.Worktree == "isolated" {
+		if len(record.Repos) != 1 || record.Repos[0] != "." {
+			return TaskResult{}, fmt.Errorf("isolation requires a single Git root")
+		}
+		cwd, err = ensureGitWorktree(record.Root, task)
+		if err != nil {
+			return TaskResult{}, err
+		}
+	}
+	var available []string
+	for name, member := range roster.Members {
+		if name != roster.Lead {
+			available = append(available, "@"+name+" ("+member.Role+")")
+		}
+	}
+	sort.Strings(available)
+	prompt := fmt.Sprintf("You are %s, coordinator among equal peers in this Rex tab. Active: %s. Available: %s. Wait for the user's request. Handle simple work yourself. For team work read %s. Invite a missing peer once with rex-ade spawn @role, then use rex-ade send @role 'message' or rex-ade say 'group update'. Reuse the same peer across turns. Coordinate independent work in parallel, share progress proactively, answer questions and verify the combined results. Never use subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], strings.Join(roles, ", "), strings.Join(available, ", "), scheduler.Paths.SkillFile) + peerProtocol
+	contextFile := filepath.Join(scheduler.Paths.ContextDir, record.Key+"-"+task+".md")
+	if err := os.WriteFile(contextFile, []byte(prompt), 0600); err != nil {
+		return TaskResult{}, err
+	}
+	harness, ok := scheduler.Registry.Resolve(lead.Harness)
+	if !ok || (harness.ContextFlag == "" && harness.ContextFileFlag == "" && !strings.Contains(harness.CmdTemplate, "{context_")) {
+		return TaskResult{}, fmt.Errorf("lead %s needs a startup context flag", lead.Harness)
+	}
+	command, err := scheduler.Registry.BuildCommandWithContext(lead.Harness, lead.Model, lead.Reasoning, lead.Permission, prompt, contextFile)
+	if err != nil {
+		return TaskResult{}, err
+	}
+
+	if lead.Permission == "collaborate" {
+		command = append(command, "--add-dir", scheduler.Paths.StateDir)
+	}
+	env := map[string]string{"REX_ADE_ROOT": record.Root, "REX_ADE_TASK": task, "REX_ADE_ROLE": lead.Name, "REX_ADE_TEAM_FILE": record.TeamFile, "REX_ADE_PROJECT": record.Key, "REX_ADE_SKILL": scheduler.Paths.SkillFile, "REX_ADE_REPOS": strings.Join(record.Repos, ",")}
+	block, err := scheduler.Client.SplitBlock(rex.SplitRequest{SessionID: anchor.SessionID, WindowID: anchor.WindowID, Direction: "right", Label: roles[0], Cwd: cwd, Command: command, Env: env, Focus: true})
+	if err != nil {
+		return TaskResult{}, err
+	}
+	if block.ID == "" || block.ID == anchor.ID || registry.Agents[block.ID] != nil || block.WindowID != anchor.WindowID || block.SessionID != anchor.SessionID || block.Label != roles[0] {
+		return TaskResult{}, fmt.Errorf("unexpected lead pane identity")
+	}
+	registry.Agents[block.ID] = &state.Agent{Project: record.Key, Root: record.Root, Task: task, Session: anchor.SessionID, Window: anchor.WindowID, Block: block.ID, Alias: block.Label, Lead: true, Manual: true, Lifecycle: "teammate", Harness: lead.Harness, Phase: "ready", Updated: time.Now().UTC()}
+	if err := registry.Save(); err != nil {
+		return TaskResult{}, err
+	}
+	return TaskResult{LeadBlock: block, WorkDir: cwd}, nil
+}

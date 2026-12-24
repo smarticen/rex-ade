@@ -1,0 +1,225 @@
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"github.com/smarticen/rex-ade/internal/state"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Paths holds all local directories used by rex-ade.
+// All team.md files live outside project Git repositories to avoid polluting source trees.
+type Paths struct {
+	ConfigDir    string
+	StateDir     string
+	TeamsDir     string
+	SnapshotsDir string
+	ContextDir   string
+	InboxDir     string
+	DeliveredDir string
+	HarnessesCfg string
+	DefaultTeam  string
+	SkillFile    string
+	ProjectsFile string
+}
+
+// DefaultPaths resolves XDG-compliant local paths for rex-ade.
+func DefaultPaths() (Paths, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return Paths{}, err
+	}
+	cfgRoot := os.Getenv("REX_ADE_CONFIG_DIR")
+	if cfgRoot == "" {
+		if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+			cfgRoot = filepath.Join(xdg, "rex-ade")
+		} else {
+			cfgRoot = filepath.Join(home, ".config", "rex-ade")
+		}
+	}
+	stateRoot := os.Getenv("REX_ADE_STATE_DIR")
+	if stateRoot == "" {
+		if xdg := os.Getenv("XDG_STATE_HOME"); xdg != "" {
+			stateRoot = filepath.Join(xdg, "rex-ade")
+		} else {
+			stateRoot = filepath.Join(home, ".local", "state", "rex-ade")
+		}
+	}
+	return NewPaths(cfgRoot, stateRoot), nil
+}
+
+// NewPaths constructs Paths from explicit config and state roots (useful in tests).
+func NewPaths(cfgRoot, stateRoot string) Paths {
+	teamsDir := filepath.Join(cfgRoot, "teams")
+	return Paths{
+		ConfigDir:    cfgRoot,
+		StateDir:     stateRoot,
+		TeamsDir:     teamsDir,
+		SnapshotsDir: filepath.Join(teamsDir, ".snapshots"),
+		ContextDir:   filepath.Join(stateRoot, "ctx"),
+		InboxDir:     filepath.Join(stateRoot, "inbox"),
+		DeliveredDir: filepath.Join(stateRoot, "delivered"),
+		HarnessesCfg: filepath.Join(cfgRoot, "harnesses.toml"),
+		DefaultTeam:  filepath.Join(cfgRoot, "default-team.md"),
+		SkillFile:    filepath.Join(cfgRoot, "SKILL.md"),
+		ProjectsFile: filepath.Join(cfgRoot, "projects.json"),
+	}
+}
+
+// EnsureDirs creates all required local directories.
+func (p Paths) EnsureDirs() error {
+	dirs := []string{
+		p.ConfigDir,
+		p.TeamsDir,
+		p.SnapshotsDir,
+		p.ContextDir,
+		p.InboxDir,
+		p.DeliveredDir,
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var nonSlugRe = regexp.MustCompile(`[^a-z0-9-]+`)
+
+// SanitizeSlug converts an arbitrary name into a safe lowercase slug.
+func SanitizeSlug(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = nonSlugRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	if s == "" {
+		return "workspace"
+	}
+	return s
+}
+
+// DiscoverRepos detects Git repositories under workspaceRoot.
+// If workspaceRoot itself is a Git repo, returns ["."].
+// Otherwise scans immediate child directories to support multi-repo workspaces (like Codex multi-root projects).
+func DiscoverRepos(workspaceRoot string) []string {
+	if _, err := os.Stat(filepath.Join(workspaceRoot, ".git")); err == nil {
+		return []string{"."}
+	}
+	entries, err := os.ReadDir(workspaceRoot)
+	if err != nil {
+		return nil
+	}
+	var repos []string
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(workspaceRoot, e.Name(), ".git")); err == nil {
+			repos = append(repos, e.Name())
+		}
+	}
+	sort.Strings(repos)
+	return repos
+}
+
+// ResolveProjectRoot resolves the workspace root for dir.
+// Supports both single-repo projects and multi-repo parent directories:
+// if dir itself contains child Git repos, it is kept as the multi-repo workspace root;
+// otherwise walks upward to find a single .git root, falling back to dir.
+func ResolveProjectRoot(dir string) (string, error) {
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return "", err
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	// If dir itself is a multi-repo container (has child .git dirs), preserve it as workspace root.
+	if repos := DiscoverRepos(abs); len(repos) > 0 && repos[0] != "." {
+		return abs, nil
+	}
+	cur := abs
+	for {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return cur, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		cur = parent
+	}
+}
+
+// ProjectKey generates a deterministic, human-readable key "<slug>-<6hex>" for a project root.
+func ProjectKey(projectRoot string) string {
+	base := SanitizeSlug(filepath.Base(projectRoot))
+	sum := sha256.Sum256([]byte(projectRoot))
+	return base + "-" + hex.EncodeToString(sum[:])[:6]
+}
+
+// TeamFilePath returns the local managed team.md path for a project root.
+func (p Paths) TeamFilePath(projectRoot string) string {
+	return filepath.Join(p.TeamsDir, ProjectKey(projectRoot)+".md")
+}
+
+// SessionLabel returns the Rex session label for a project root.
+func SessionLabel(projectRoot string) string {
+	return "proj:" + ProjectKey(projectRoot)
+}
+
+// ProjectRecord stores the mapping between project key, absolute path, and discovered repos.
+type ProjectRecord struct {
+	Key          string   `json:"key"`
+	Root         string   `json:"root"`
+	Repos        []string `json:"repos,omitempty"`
+	SessionLabel string   `json:"session_label"`
+	TeamFile     string   `json:"team_file"`
+}
+
+// RegisterProject persists the project-key <-> root (+ multi-repo list) mapping in projects.json.
+func (p Paths) RegisterProject(projectRoot string) (ProjectRecord, error) {
+	if err := p.EnsureDirs(); err != nil {
+		return ProjectRecord{}, err
+	}
+	registry, err := state.Open(p.StateDir)
+	if err != nil {
+		return ProjectRecord{}, err
+	}
+	defer registry.Close()
+	records := map[string]ProjectRecord{}
+	if data, err := os.ReadFile(p.ProjectsFile); err == nil {
+		if err = json.Unmarshal(data, &records); err != nil || records == nil {
+			return ProjectRecord{}, fmt.Errorf("invalid projects file")
+		}
+	} else if !os.IsNotExist(err) {
+		return ProjectRecord{}, err
+	}
+	rec := ProjectRecord{
+		Key:          ProjectKey(projectRoot),
+		Root:         projectRoot,
+		Repos:        DiscoverRepos(projectRoot),
+		SessionLabel: SessionLabel(projectRoot),
+		TeamFile:     p.TeamFilePath(projectRoot),
+	}
+	if previous, ok := records[rec.Key]; ok && previous.Root != rec.Root {
+		return ProjectRecord{}, fmt.Errorf("project key collision")
+	}
+	records[rec.Key] = rec
+	if err := state.Write(p.ProjectsFile, records); err != nil {
+		return ProjectRecord{}, err
+	}
+	return rec, nil
+}

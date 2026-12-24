@@ -1,0 +1,209 @@
+package layout
+
+import (
+	"fmt"
+	"github.com/smarticen/rex-ade/internal/config"
+	"github.com/smarticen/rex-ade/internal/mailbox"
+	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+type splitRecorder struct {
+	*rex.MockClient
+	requests []rex.SplitRequest
+}
+
+func (client *splitRecorder) SplitBlock(request rex.SplitRequest) (rex.Block, error) {
+	client.requests = append(client.requests, request)
+	return client.MockClient.SplitBlock(request)
+}
+func TestStartInManualTabs(testingContext *testing.T) {
+	root := testingContext.TempDir()
+	paths := config.NewPaths(root+"/config", root+"/state")
+	registry, err := config.LoadHarnessRegistry("", testLookPath("codex"))
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	client := &splitRecorder{MockClient: rex.NewMockClient()}
+	scheduler := Scheduler{Client: client, Paths: paths, Registry: registry}
+	manager := mailbox.Manager{Client: client, Paths: paths}
+	session, _ := client.CreateSession("personal", root)
+	first, anchor, _ := client.CreateWindow(session.ID, "one", root, nil, nil)
+	_, other, _ := client.CreateWindow(session.ID, "two", root, nil, nil)
+	if _, err := scheduler.Start(anchor.ID, root, []string{"@unknown"}); err == nil || len(client.Blocks) != 2 {
+		testingContext.Fatal("invalid role opened panes")
+	}
+	started, err := scheduler.Start(anchor.ID, root, nil)
+	if err != nil || len(started) != 1 {
+		testingContext.Fatal(started, err)
+	}
+	if _, err := scheduler.Start(anchor.ID, root, nil); err == nil {
+		testingContext.Fatal("duplicate team")
+	}
+	if len(client.requests) != 1 || !strings.Contains(strings.Join(client.requests[0].Command, " "), "rex-ade send") {
+		testingContext.Fatal("lead instructions missing")
+	}
+	record, err := paths.RegisterProject(root)
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	spawned, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: session.ID, WindowID: first.ID, Member: "coder"})
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	started = append(started, spawned.Block)
+	second, err := scheduler.Start(other.ID, root, []string{"@coder"})
+	if err != nil || len(second) != 2 {
+		testingContext.Fatal(second, err)
+	}
+	if len(client.Windows) != 2 || len(client.Sessions) != 1 || client.Blocks[anchor.ID] != anchor || client.Blocks[other.ID] != other {
+		testingContext.Fatal("changed existing panes")
+	}
+	for _, request := range client.requests {
+		if !strings.Contains(strings.Join(request.Command, " "), "--dangerously-bypass-approvals-and-sandbox") {
+			testingContext.Fatal("missing Codex full permissions")
+		}
+	}
+	worker, err := manager.ResolveAlias(session.ID, first.ID, "@coder")
+	if err != nil || worker.ID != started[1].ID {
+		testingContext.Fatal(worker, err)
+	}
+	for _, block := range started {
+		block.ProgramStatus = rex.StatusIdle
+		client.Blocks[block.ID] = block
+	}
+	sent, err := manager.Send(mailbox.Message{FromBlock: started[0].ID, ToBlock: worker.ID, Body: "review", ExpectReply: true})
+	if err != nil || !sent.Delivered {
+		testingContext.Fatal(sent, err)
+	}
+	reply, err := manager.Reply(sent.Message.ID, worker.ID, "@coder", "done")
+	if err != nil || !reply.Delivered || len(client.Sent[second[1].ID]) != 0 {
+		testingContext.Fatal(reply, err)
+	}
+}
+
+func TestWorkerFixture(testingContext *testing.T) {
+	if os.Getenv("ADE_TEST_WORKER") == "1" {
+		fmt.Print("review passed")
+		os.Exit(0)
+	}
+}
+func TestDelegateLifecycle(testingContext *testing.T) {
+	root := testingContext.TempDir()
+	paths := config.NewPaths(root+"/config", root+"/state")
+	harnesses, err := config.LoadHarnessRegistry("", testLookPath("codex"))
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	client := &splitRecorder{MockClient: rex.NewMockClient()}
+	scheduler := Scheduler{Client: client, Paths: paths, Registry: harnesses}
+	session, _ := client.CreateSession("project", root)
+	_, anchor, _ := client.CreateWindow(session.ID, "manual", root, nil, nil)
+	started, err := scheduler.Start(anchor.ID, root, nil)
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	lead := started[0]
+	testingContext.Setenv("ADE_TEST_WORKER", "1")
+	if _, err := scheduler.Delegate(anchor.ID, "@coder", "wrong pane", nil); err == nil {
+		testingContext.Fatal("unmanaged delegation")
+	}
+	report, err := scheduler.Delegate(lead.ID, "@reviewer", "inspect diff", func(id string) error {
+		request := client.requests[len(client.requests)-1]
+		if request.Focus || request.Command[1] != "_worker" || request.Command[3] != "exec" || !strings.Contains(strings.Join(request.Command, " "), "inspect diff") {
+			testingContext.Fatal(request)
+		}
+		if err := RunWorker(paths.StateDir, id, []string{os.Args[0], "-test.run=^TestWorkerFixture$"}); err != nil {
+			return err
+		}
+		return client.CloseBlock(id)
+	})
+	if err != nil || report != "review passed" || len(client.Blocks) != 2 {
+		testingContext.Fatal(report, err)
+	}
+	_, err = scheduler.Delegate(lead.ID, "@coder", "fail", func(id string) error { return RunWorker(paths.StateDir, id, []string{root + "/missing", "test"}) })
+	if err == nil {
+		testingContext.Fatal("failure hidden")
+	}
+	registry, err := state.Open(paths.StateDir)
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	defer registry.Close()
+	if len(registry.Results) != 2 || registry.Results[1].Phase != "failed" || registry.Results[0].Parent != lead.ID {
+		testingContext.Fatal(registry.Results)
+	}
+}
+
+func TestPersistentRoom(testingContext *testing.T) {
+	root := testingContext.TempDir()
+	paths := config.NewPaths(root+"/cfg", root+"/state")
+	harnesses, err := config.LoadHarnessRegistry("", testLookPath("codex"))
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	client := rex.NewMockClient()
+	scheduler := Scheduler{Client: client, Paths: paths, Registry: harnesses}
+	manager := mailbox.Manager{Client: client, Paths: paths}
+	session, _ := client.CreateSession("demo", root)
+	window, anchor, _ := client.CreateWindow(session.ID, "team", root, nil, nil)
+	_, other, _ := client.CreateWindow(session.ID, "other", root, nil, nil)
+	peers, err := scheduler.Start(anchor.ID, root, []string{"coder", "reviewer"})
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	outside, err := scheduler.Start(other.ID, root, nil)
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	lead, coder, reviewer := peers[0], peers[1], peers[2]
+	if err := manager.Say(coder.ID, "progress"); err != nil {
+		testingContext.Fatal(err)
+	}
+	for _, peer := range []rex.Block{lead, reviewer} {
+		message, err := manager.Listen(peer.ID, time.Second)
+		if err != nil || message.Body != "progress" {
+			testingContext.Fatal(message, err)
+		}
+	}
+	_, messages, err := manager.Room(outside[0].ID)
+	if err != nil || len(messages) != 0 {
+		testingContext.Fatal("leak", err)
+	}
+	record, err := paths.RegisterProject(root)
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	for _, body := range []string{"first", "continue"} {
+		reused, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: session.ID, WindowID: window.ID, Member: "coder"})
+		if err != nil || !reused.Reused || reused.Block.ID != coder.ID {
+			testingContext.Fatal(reused, err)
+		}
+		if _, err := manager.Send(mailbox.Message{FromBlock: lead.ID, ToBlock: coder.ID, Body: body}); err != nil {
+			testingContext.Fatal(err)
+		}
+		received, err := manager.Listen(coder.ID, time.Second)
+		if err != nil || received.Body != body {
+			testingContext.Fatal(received, err)
+		}
+		registry, err := state.Open(paths.StateDir)
+		if err != nil {
+			testingContext.Fatal(err)
+		}
+		agent := registry.Agents[coder.ID]
+		if err := registry.FinishTurn(agent, "accepted", ""); err != nil {
+			testingContext.Fatal(err)
+		}
+		if err := registry.FinishTurn(agent, "completed", body); err != nil {
+			testingContext.Fatal(err)
+		}
+		if err := registry.Save(); err != nil {
+			testingContext.Fatal(err)
+		}
+		registry.Close()
+	}
+}
