@@ -1,21 +1,27 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/smarticen/rex-ade/internal/board"
 	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/layout"
 	"github.com/smarticen/rex-ade/internal/mailbox"
 	"github.com/smarticen/rex-ade/internal/rex"
 	"github.com/smarticen/rex-ade/internal/team"
 )
+
+var version = "dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -39,6 +45,12 @@ func main() {
 	args := os.Args[2:]
 
 	switch cmd {
+	case "version", "--version", "-v":
+		fmt.Println(version)
+	case "setup":
+		cmdSetup(paths, args)
+	case "board":
+		cmdBoard(client, paths, reg, args)
 	case "doctor", "harnesses":
 		cmdDoctor(paths, reg, args)
 	case "_worker":
@@ -55,11 +67,21 @@ func main() {
 		}
 		fmt.Println(report)
 	case "start":
+		fs := flag.NewFlagSet("start", flag.ExitOnError)
+		noBoard := fs.Bool("no-board", false, "skip opening the leftmost collaboration workflow pane")
+		boardRatio := fs.Int("board-ratio", 0, "width percentage of leftmost workflow pane (10..45, default 22)")
+		parseFlags(fs, args)
+		if err := ensureRuntimeAssets(paths); err != nil {
+			fatal(err)
+		}
 		root, err := config.ResolveProjectRoot("")
 		if err != nil {
 			fatal(err)
 		}
-		started, err := sched.Start(os.Getenv("REX_BLOCK"), root, args)
+		started, err := sched.StartWithOptions(os.Getenv("REX_BLOCK"), root, fs.Args(), layout.StartOptions{
+			NoBoard:    *noBoard,
+			BoardRatio: *boardRatio,
+		})
 		for _, block := range started {
 			fmt.Printf("%s  %s\n", block.Label, block.ID)
 		}
@@ -108,6 +130,9 @@ func main() {
 	case "reply":
 		cmdReply(mb, args)
 	case "watch":
+		if err := ensureRuntimeAssets(paths); err != nil {
+			fatal(err)
+		}
 		duration := "10m"
 		if len(args) > 0 {
 			duration = args[0]
@@ -138,6 +163,97 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
 		printUsage()
 		os.Exit(1)
+	}
+}
+
+func cmdSetup(paths config.Paths, args []string) {
+	fs := flag.NewFlagSet("setup", flag.ExitOnError)
+	rexConfigDir := fs.String("rex-config-dir", "", "Rex config directory (defaults to ~/.config/rex)")
+	noRexConfig := fs.Bool("no-rex-config", false, "do not modify Rex init.lua or reload Rex")
+	parseFlags(fs, args)
+
+	res, err := runSetup(paths, SetupOptions{
+		RexConfigDir: *rexConfigDir,
+		NoRexConfig:  *noRexConfig,
+	})
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Printf("Installed SKILL.md     : %s\n", res.SkillFile)
+	fmt.Printf("Installed status hook  : %s\n", res.StatusHookFile)
+	fmt.Printf("Installed Rex plugin   : %s\n", res.PluginDir)
+	if !*noRexConfig {
+		if res.RexInitUpdated {
+			fmt.Printf("Updated Rex init.lua   : %s\n", res.RexInitFile)
+		} else {
+			fmt.Printf("Rex init.lua unchanged : %s (already configured)\n", res.RexInitFile)
+		}
+		if res.RexReloaded {
+			fmt.Println("Reloaded Rex config.")
+		}
+	}
+}
+
+func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry, args []string) {
+	fs := flag.NewFlagSet("board", flag.ExitOnError)
+	sessionID := fs.String("session", "", "Rex session ID")
+	windowID := fs.String("window", "", "Rex window/tab ID")
+	root := fs.String("root", "", "project root directory")
+	once := fs.Bool("once", false, "render once and exit")
+	asJSON := fs.Bool("json", false, "output snapshot as JSON")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
+	width := fs.Int("width", 0, "override output width in columns")
+	height := fs.Int("height", 0, "override output height in rows")
+	interval := fs.Duration("interval", 3*time.Second, "refresh polling interval")
+	parseFlags(fs, args)
+
+	dir := *root
+	if dir == "" {
+		dir = os.Getenv("REX_ADE_ROOT")
+	}
+	resolvedRoot, err := config.ResolveProjectRoot(dir)
+	if err != nil {
+		fatal(err)
+	}
+	sid, wid := *sessionID, *windowID
+	if (sid == "" || wid == "") && os.Getenv("REX_BLOCK") != "" {
+		if cur, err := client.GetBlock(os.Getenv("REX_BLOCK")); err == nil {
+			if sid == "" {
+				sid = cur.SessionID
+			}
+			if wid == "" {
+				wid = cur.WindowID
+			}
+		}
+	}
+	teamFile := ""
+	if *root == "" {
+		teamFile = os.Getenv("REX_ADE_TEAM_FILE")
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := board.Run(ctx, board.RunOptions{
+		Collect: board.CollectOptions{
+			Paths:     paths,
+			Registry:  reg,
+			Client:    client,
+			Root:      resolvedRoot,
+			SessionID: sid,
+			WindowID:  wid,
+			TeamFile:  teamFile,
+			TaskSlug:  os.Getenv("REX_ADE_TASK"),
+		},
+		Out:      os.Stdout,
+		Once:     *once,
+		JSON:     *asJSON,
+		NoColor:  *noColor,
+		Width:    *width,
+		Height:   *height,
+		Interval: *interval,
+	}); err != nil {
+		fatal(err)
 	}
 }
 
@@ -534,6 +650,12 @@ func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 			argv, _ := reg.BuildCommand(m.Harness, m.Model, m.Reasoning, m.Permission)
 			fmt.Printf("  @%-12s -> %s\n", name, strings.Join(argv, " "))
 		}
+		if len(tm.Workflow) > 0 {
+			fmt.Println("Workflow:")
+			for _, step := range tm.Workflow {
+				fmt.Printf("  - %s\n", step.Format())
+			}
+		}
 
 	case "member":
 		if len(rest) < 2 {
@@ -649,8 +771,10 @@ func printUsage() {
 	fmt.Print(`rex-ade — Explicit, zero-daemon Agentic Development Environment for Rex
 
 Usage:
+  rex-ade setup [--rex-config-dir DIR] [--no-rex-config]  Install Rex plugin, hook, and SKILL.md
   rex-ade doctor [--write-harnesses] [--json]   Detect locally installed agent CLIs (codex, claude, agy, dsh, opencode, pi)
-  rex-ade start [@role ...]                     Start the lead in this Rex tab
+  rex-ade start [--no-board] [--board-ratio N] [@role ...]  Start the workflow pane and lead in this Rex tab
+  rex-ade board [--once] [--json] [--no-color]  Show live repos, tab members, and team.md workflow
   rex-ade delegate @role "assignment"           Run one worker and return its report
   rex-ade open [dir]                            Open or focus project session (single-repo or multi-repo workspace)
   rex-ade task new <slug> [--worktree]          Open a task tab and launch the lead agent (works even without team.md)
@@ -666,5 +790,6 @@ Usage:
   rex-ade history | inbox | ready | receive
   rex-ade resolve <message-id> submitted|cancelled
   rex-ade team <path|init|edit|validate|member|history|undo>
+  rex-ade version                               Print rex-ade version
 `)
 }

@@ -1,22 +1,24 @@
 # 使用指南
 
-[返回首页](../README.md) · [协作架构](architecture.md)
+[返回中文首页](../README.zh-CN.md) · [English README](../README.md) · [协作架构](architecture.md)
 
 ## 安装与检查
 
-`make install-plugin` 将 CLI 装到 `~/.local/bin`，将 Lua 文件装到 `~/.config/rex/plugins/rex-ade`，将 Skill 和事件脚本装到 `~/.config/rex-ade`。安装会覆盖同名插件文件。使用自定义路径时，请让 Make 的 `ADE_CONFIG_DIR` 与运行时的 `REX_ADE_CONFIG_DIR` 一致。
+推荐使用一键安装脚本完成二进制、Skill、状态钩子、Rex 插件、`PATH` 和 `rex config reload` 的配置：
 
-CLI 可以独立启动。要启用 Rex 命令面板，在 `~/.config/rex/init.lua` 中加入以下一行，再运行 `rex config reload`。
-
-```lua
-require("plugins.rex-ade").setup({})
+```sh
+curl -fsSL https://raw.githubusercontent.com/smarticen/rex-ade/main/install.sh | sh
 ```
 
-在 Rex 终端运行 `rex version` 和 `rex-ade doctor`。检测成功仅代表找到了可执行文件。模型、登录状态和 CLI 版本仍会影响启动。
+也可在本地仓库中执行 `./install.sh`，或使用 `go install github.com/smarticen/rex-ade/cmd/rex-ade@latest` 后运行 `rex-ade setup`（二进制内嵌了运行时资源，`rex-ade start` 和 `rex-ade watch` 在资源缺失时也会自动补全）。
+
+支持常用脚本选项：`--prefix DIR`、`--version TAG`、`--from-source`、`--no-path`、`--no-rex-config`、`--dry-run`、`--uninstall`。若从源码使用 `make install-plugin` 安装，请保持 Make 的 `ADE_CONFIG_DIR` 与运行时的 `REX_ADE_CONFIG_DIR` 一致。
+
+在 Rex 终端运行 `rex version`、`rex-ade version` 和 `rex-ade doctor`。检测成功仅代表找到了可执行文件。模型、登录状态和 CLI 版本仍会影响启动。
 
 ## 团队与权限
 
-没有团队文件时使用内存中的默认角色，成员与协调者使用同一 CLI。需要指定模型或混合 CLI 时，在目标项目根目录执行以下命令。
+没有团队文件时使用内存中的默认角色，成员与协调者使用同一 CLI。需要指定模型、混合 CLI、子仓库或自定义协作流程时，在目标项目根目录执行以下命令。
 
 ```sh
 rex-ade team init
@@ -25,7 +27,13 @@ rex-ade team edit
 rex-ade team validate
 ```
 
-[团队模板](../templates/default-team.md)展示字段结构。把模型改为账号可用的名称。需要自定义启动参数时，参考 [harnesses.toml](../templates/harnesses.toml)。
+[团队模板](../templates/default-team.md)展示字段结构，包括：
+
+- `layout.board`: 设为 `false` 可默认关闭 `rex-ade start` 打开的最左侧流程窗格（默认为 `true`）。
+- `layout.board_ratio`: 最左侧流程窗格宽度百分比，范围 `10..45`，默认 `22`。
+- `workflow`: 标准化协作流向列表。支持箭头写法（`"architect -> coder: assign & scope"`、`"coder <-> reviewer: discuss & review"`，兼容 `→`/`↔` 与 `|` 分隔说明）和结构化写法（`from`、`to`、`label`/`via`/`note`、`bidirectional`/`mode`）。`rex-ade team validate` 会检查端点是否存在、禁止自环与对 `all` 使用双向箭头。
+
+把模型改为账号可用的名称。需要自定义启动参数时，参考 [harnesses.toml](../templates/harnesses.toml)。
 
 | 权限 | 启动行为 |
 | --- | --- |
@@ -39,10 +47,12 @@ rex-ade team validate
 
 ## 日常使用
 
-新标签页中运行 `rex-ade start`，之后直接描述需求。`rex-ade start @coder` 会同时打开指定队友。以下命令供 Agent 或排障使用。
+新标签页中运行 `rex-ade start`，会自动在最左侧打开窄宽度 `workflow` 流程窗格（运行 `rex-ade board`），保留原终端并在右侧启动协调者。`rex-ade start @coder` 会同时打开指定队友；`--board-ratio 20` 可调整左侧宽度，`--no-board` 可跳过打开流程窗格。以下命令供 Agent 或排障使用。
 
 | 命令 | 用途 |
 | --- | --- |
+| `rex-ade board [--once] [--json]` | 打开或导出当前标签页的仓库、成员与协作流程面板 |
+| `rex-ade setup` | 重新部署内嵌的 Skill、状态钩子与 Rex Lua 插件 |
 | `rex-ade status --json` | 查看注册成员与实时程序状态 |
 | `rex-ade spawn @coder` | 邀请或复用当前页成员 |
 | `rex-ade send @coder "请核对接口"` | 发送单行私聊 |
@@ -50,7 +60,7 @@ rex-ade team validate
 | `rex-ade chat` | 查看当前页群消息和自己的私聊 |
 | `rex-ade inbox` / `rex-ade history` | 查看本地待处理消息和交付记录 |
 
-`layout.max_panes` 限制成员数，不计协调者。长驻模式交付后保留窗格，结束协作时在 Rex 中手动关闭。关闭进程后不保证恢复对话。旧版 `delegate` 用于一次性任务。
+`layout.max_panes` 限制成员数，不计协调者和最左侧流程窗格。长驻模式交付后保留窗格，结束协作时在 Rex 中手动关闭。关闭进程后不保证恢复对话。旧版 `delegate` 用于一次性任务。
 
 ## 工作目录与恢复
 
@@ -60,4 +70,4 @@ rex-ade team validate
 
 ## 卸载
 
-移除自己添加的 Lua 加载行并重新加载 Rex。按安装路径移除 `rex-ade` 二进制和插件目录。备份团队配置和本地消息后，再决定是否删除对应的配置与状态目录。
+可运行 `./install.sh --uninstall` 或 `curl -fsSL https://raw.githubusercontent.com/smarticen/rex-ade/main/install.sh | sh -s -- --uninstall`，自动移除二进制、Rex 插件目录及安装器写入的 `PATH` 行。随后移除自己在 `~/.config/rex/init.lua` 中保留的 `require("plugins.rex-ade").setup({})` 并重新加载 Rex。备份团队配置和本地消息后，再决定是否删除对应的配置与状态目录。

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -46,14 +47,16 @@ type Block struct {
 
 // SplitRequest describes parameters for spawning a new pane/block in Rex.
 type SplitRequest struct {
-	SessionID string
-	WindowID  string
-	Direction string // "right" | "down" | "floating"
-	Label     string
-	Cwd       string
-	Command   []string
-	Env       map[string]string
-	Focus     bool
+	SessionID   string
+	WindowID    string
+	AnchorBlock string // optional block ID passed via -b
+	Direction   string // "left" | "right" | "up" | "above" | "down" | "below" | "floating"
+	Ratio       int    // optional split percentage (1..99) passed via --ratio
+	Label       string
+	Cwd         string
+	Command     []string
+	Env         map[string]string
+	Focus       bool
 }
 
 // Client abstracts all interactions with the Rex server so business logic is
@@ -233,12 +236,24 @@ func statusRecord(raw []byte) (ProgramStatus, time.Time) {
 }
 func (client *CLIClient) launch(req SplitRequest) (Block, error) {
 	args := []string{"run", "--json", "-s", req.SessionID, "--cwd", req.Cwd, "--shell=none"}
+	ratioIdx := -1
 	if req.WindowID != "" {
 		direction := req.Direction
-		if direction == "down" {
+		switch direction {
+		case "down":
 			direction = "below"
+		case "up":
+			direction = "above"
 		}
-		args = append(args, "-w", req.WindowID, "--split", direction)
+		args = append(args, "-w", req.WindowID)
+		if req.AnchorBlock != "" {
+			args = append(args, "-b", req.AnchorBlock)
+		}
+		args = append(args, "--split", direction)
+		if req.Ratio > 0 && req.Ratio < 100 {
+			ratioIdx = len(args)
+			args = append(args, "--ratio", strconv.Itoa(req.Ratio))
+		}
 	}
 	if req.Label != "" {
 		args = append(args, "--label", req.Label)
@@ -257,6 +272,12 @@ func (client *CLIClient) launch(req SplitRequest) (Block, error) {
 	args = append(args, "--")
 	args = append(args, req.Command...)
 	raw, err := client.run("", args...)
+	if err != nil && ratioIdx >= 0 && strings.Contains(err.Error(), "unknown flag: --ratio") {
+		retryArgs := make([]string, 0, len(args)-2)
+		retryArgs = append(retryArgs, args[:ratioIdx]...)
+		retryArgs = append(retryArgs, args[ratioIdx+2:]...)
+		raw, err = client.run("", retryArgs...)
+	}
 	if err != nil {
 		return Block{}, err
 	}

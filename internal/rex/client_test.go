@@ -65,3 +65,70 @@ esac
 		testingContext.Fatal("ambiguous status")
 	}
 }
+
+func TestCLISplitAnchorAndRatioFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	path := filepath.Join(t.TempDir(), "rex")
+	script := `#!/bin/sh
+case "$*" in
+ "run --json -s session:1 --cwd /tmp --shell=none -w window:1 -b anchor:1 --split left --ratio 22 --label workflow --focus=false "*" -- rex-ade board")
+   echo '{"block_ids":["block:2"]}'
+   ;;
+ *)
+   exit 1
+   ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := CLIClient{Bin: path}
+	blk, err := client.SplitBlock(SplitRequest{
+		SessionID:   "session:1",
+		WindowID:    "window:1",
+		AnchorBlock: "anchor:1",
+		Direction:   "left",
+		Ratio:       22,
+		Label:       "workflow",
+		Cwd:         "/tmp",
+		Command:     []string{"rex-ade", "board"},
+	})
+	if err != nil || blk.ID != "block:2" {
+		t.Fatalf("expected block:2, got %+v err=%v", blk, err)
+	}
+
+	fallbackPath := filepath.Join(t.TempDir(), "rex-old")
+	fallbackScript := `#!/bin/sh
+case "$*" in
+ *"--ratio"*)
+   echo "unknown flag: --ratio" >&2
+   exit 2
+   ;;
+ "run --json -s session:1 --cwd /tmp --shell=none -w window:1 -b anchor:1 --split left --label workflow --focus=false "*" -- rex-ade board")
+   echo '{"block_ids":["block:3"]}'
+   ;;
+ *)
+   exit 1
+   ;;
+esac
+`
+	if err := os.WriteFile(fallbackPath, []byte(fallbackScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldClient := CLIClient{Bin: fallbackPath}
+	blk, err = oldClient.SplitBlock(SplitRequest{
+		SessionID:   "session:1",
+		WindowID:    "window:1",
+		AnchorBlock: "anchor:1",
+		Direction:   "left",
+		Ratio:       22,
+		Label:       "workflow",
+		Cwd:         "/tmp",
+		Command:     []string{"rex-ade", "board"},
+	})
+	if err != nil || blk.ID != "block:3" {
+		t.Fatalf("expected fallback block:3, got %+v err=%v", blk, err)
+	}
+}

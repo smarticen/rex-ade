@@ -4,6 +4,7 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
+  board_ratio: 22
 lead: architect
 members:
   architect:
@@ -31,6 +32,12 @@ members:
     worktree: inherit
     readonly: true
     role: 代码评审与并发/边界问题审计
+workflow:
+  - "user -> architect: requirements & delivery"
+  - "architect -> coder: assign & scope"
+  - "architect -> reviewer: review criteria"
+  - "coder <-> reviewer: discuss & review"
+  - "reviewer -> architect: review verdict"
 ---
 
 # 团队协作协议

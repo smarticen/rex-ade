@@ -18,6 +18,7 @@ local defaults = {
     new_task = nil,     -- e.g. "ctrl+a>t"
     edit_team = nil,    -- e.g. "ctrl+a>e"
     status = nil,       -- e.g. "ctrl+a>s"
+    board = nil,        -- e.g. "ctrl+a>w"
   },
 }
 

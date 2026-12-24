@@ -31,9 +31,22 @@ func (scheduler *Scheduler) currentTeam(record config.ProjectRecord) (*team.Team
 	return defaults, nil
 }
 
+// StartOptions controls optional workflow board pane behavior for rex-ade start.
+type StartOptions struct {
+	NoBoard    bool
+	BoardRatio int
+}
+
 func (scheduler *Scheduler) Start(blockID, root string, members []string) ([]rex.Block, error) {
+	return scheduler.StartWithOptions(blockID, root, members, StartOptions{})
+}
+
+func (scheduler *Scheduler) StartWithOptions(blockID, root string, members []string, opts StartOptions) ([]rex.Block, error) {
 	if blockID == "" {
 		return nil, fmt.Errorf("run rex-ade start inside a Rex tab")
+	}
+	if opts.BoardRatio != 0 && (opts.BoardRatio < 10 || opts.BoardRatio > 45) {
+		return nil, fmt.Errorf("board ratio must be between 10 and 45, got %d", opts.BoardRatio)
 	}
 	anchor, err := scheduler.Client.GetBlock(blockID)
 	if err != nil {
@@ -70,7 +83,7 @@ func (scheduler *Scheduler) Start(blockID, root string, members []string) ([]rex
 		seen[name] = true
 		roles = append(roles, "@"+name)
 	}
-	lead, err := scheduler.startLead(record, anchor, roster, roles)
+	lead, err := scheduler.startLead(record, anchor, roster, roles, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +98,50 @@ func (scheduler *Scheduler) Start(blockID, root string, members []string) ([]rex
 	return started, nil
 }
 
-func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Block, roster *team.Team, roles []string) (TaskResult, error) {
+func formatWorkflowPrompt(roster *team.Team) string {
+	steps, _ := roster.EffectiveWorkflow()
+	if len(steps) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(steps))
+	for _, s := range steps {
+		arrow := "->"
+		if s.Bidirectional {
+			arrow = "<->"
+		}
+		from := s.From
+		if from != "user" && from != "all" {
+			from = "@" + from
+		}
+		to := s.To
+		if to != "user" && to != "all" {
+			to = "@" + to
+		}
+		parts = append(parts, from+arrow+to)
+	}
+	return "Workflow: " + strings.Join(parts, ", ") + ". "
+}
+
+func pickBoardLabel(blocks []rex.Block) string {
+	for i := 1; ; i++ {
+		label := "workflow"
+		if i > 1 {
+			label = fmt.Sprintf("workflow-%d", i)
+		}
+		used := false
+		for _, blk := range blocks {
+			if strings.EqualFold(blk.Label, label) {
+				used = true
+				break
+			}
+		}
+		if !used {
+			return label
+		}
+	}
+}
+
+func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Block, roster *team.Team, roles []string, opts StartOptions) (TaskResult, error) {
 	registry, err := state.Open(scheduler.Paths.StateDir)
 	if err != nil {
 		return TaskResult{}, err
@@ -131,7 +187,7 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		}
 	}
 	sort.Strings(available)
-	prompt := fmt.Sprintf("You are %s, coordinator among equal peers in this Rex tab. Active: %s. Available: %s. Wait for the user's request. Handle simple work yourself. For team work read %s. Invite a missing peer once with rex-ade spawn @role, then use rex-ade send @role 'message' or rex-ade say 'group update'. Reuse the same peer across turns. Coordinate independent work in parallel, share progress proactively, answer questions and verify the combined results. Never use subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], strings.Join(roles, ", "), strings.Join(available, ", "), scheduler.Paths.SkillFile) + peerProtocol
+	prompt := fmt.Sprintf("You are %s, coordinator among equal peers in this Rex tab. Active: %s. Available: %s. %sWait for the user's request. Handle simple work yourself. For team work read %s. Invite a missing peer once with rex-ade spawn @role, then use rex-ade send @role 'message' or rex-ade say 'group update'. Reuse the same peer across turns. Coordinate independent work in parallel, share progress proactively, answer questions and verify the combined results. Never use subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], strings.Join(roles, ", "), strings.Join(available, ", "), formatWorkflowPrompt(roster), scheduler.Paths.SkillFile) + peerProtocol
 	contextFile := filepath.Join(scheduler.Paths.ContextDir, record.Key+"-"+task+".md")
 	if err := os.WriteFile(contextFile, []byte(prompt), 0600); err != nil {
 		return TaskResult{}, err
@@ -149,16 +205,67 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		command = append(command, "--add-dir", scheduler.Paths.StateDir)
 	}
 	env := map[string]string{"REX_ADE_ROOT": record.Root, "REX_ADE_TASK": task, "REX_ADE_ROLE": lead.Name, "REX_ADE_TEAM_FILE": record.TeamFile, "REX_ADE_PROJECT": record.Key, "REX_ADE_SKILL": scheduler.Paths.SkillFile, "REX_ADE_REPOS": strings.Join(record.Repos, ",")}
-	block, err := scheduler.Client.SplitBlock(rex.SplitRequest{SessionID: anchor.SessionID, WindowID: anchor.WindowID, Direction: "right", Label: roles[0], Cwd: cwd, Command: command, Env: env, Focus: true})
+
+	var boardBlock rex.Block
+	if roster.Layout.ShowBoard() && !opts.NoBoard {
+		boardRatio := opts.BoardRatio
+		if boardRatio <= 0 {
+			boardRatio = roster.Layout.EffectiveBoardRatio()
+		}
+		binary, execErr := os.Executable()
+		if execErr != nil || binary == "" {
+			binary = "rex-ade"
+		}
+		boardEnv := make(map[string]string, len(env))
+		for k, v := range env {
+			boardEnv[k] = v
+		}
+		boardBlock, err = scheduler.Client.SplitBlock(rex.SplitRequest{
+			SessionID:   anchor.SessionID,
+			WindowID:    anchor.WindowID,
+			AnchorBlock: anchor.ID,
+			Direction:   "left",
+			Ratio:       boardRatio,
+			Label:       pickBoardLabel(blocks),
+			Cwd:         cwd,
+			Command:     []string{binary, "board", "--session", anchor.SessionID, "--window", anchor.WindowID, "--root", record.Root},
+			Env:         boardEnv,
+			Focus:       false,
+		})
+		if err != nil {
+			return TaskResult{}, err
+		}
+	}
+
+	block, err := scheduler.Client.SplitBlock(rex.SplitRequest{
+		SessionID:   anchor.SessionID,
+		WindowID:    anchor.WindowID,
+		AnchorBlock: anchor.ID,
+		Direction:   "right",
+		Label:       roles[0],
+		Cwd:         cwd,
+		Command:     command,
+		Env:         env,
+		Focus:       true,
+	})
 	if err != nil {
+		if boardBlock.ID != "" {
+			_ = scheduler.Client.CloseBlock(boardBlock.ID)
+		}
 		return TaskResult{}, err
 	}
 	if block.ID == "" || block.ID == anchor.ID || registry.Agents[block.ID] != nil || block.WindowID != anchor.WindowID || block.SessionID != anchor.SessionID || block.Label != roles[0] {
+		if boardBlock.ID != "" {
+			_ = scheduler.Client.CloseBlock(boardBlock.ID)
+		}
 		return TaskResult{}, fmt.Errorf("unexpected lead pane identity")
 	}
 	registry.Agents[block.ID] = &state.Agent{Project: record.Key, Root: record.Root, Task: task, Session: anchor.SessionID, Window: anchor.WindowID, Block: block.ID, Alias: block.Label, Lead: true, Manual: true, Lifecycle: "teammate", Harness: lead.Harness, Phase: "ready", Updated: time.Now().UTC()}
 	if err := registry.Save(); err != nil {
+		if boardBlock.ID != "" {
+			_ = scheduler.Client.CloseBlock(boardBlock.ID)
+		}
 		return TaskResult{}, err
 	}
-	return TaskResult{LeadBlock: block, WorkDir: cwd}, nil
+	return TaskResult{LeadBlock: block, BoardBlock: boardBlock, WorkDir: cwd}, nil
 }

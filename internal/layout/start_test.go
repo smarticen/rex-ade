@@ -44,8 +44,15 @@ func TestStartInManualTabs(testingContext *testing.T) {
 	if _, err := scheduler.Start(anchor.ID, root, nil); err == nil {
 		testingContext.Fatal("duplicate team")
 	}
-	if len(client.requests) != 1 || !strings.Contains(strings.Join(client.requests[0].Command, " "), "rex-ade send") {
-		testingContext.Fatal("lead instructions missing")
+	if len(client.requests) != 2 {
+		testingContext.Fatalf("expected board + lead splits, got %d", len(client.requests))
+	}
+	boardReq, leadReq := client.requests[0], client.requests[1]
+	if boardReq.Direction != "left" || boardReq.Ratio != 22 || boardReq.AnchorBlock != anchor.ID || boardReq.Focus || boardReq.Label != "workflow" || len(boardReq.Command) < 2 || boardReq.Command[1] != "board" {
+		testingContext.Fatalf("unexpected board split request: %+v", boardReq)
+	}
+	if leadReq.Direction != "right" || leadReq.AnchorBlock != anchor.ID || !leadReq.Focus || !strings.Contains(strings.Join(leadReq.Command, " "), "rex-ade send") || !strings.Contains(strings.Join(leadReq.Command, " "), "Workflow:") {
+		testingContext.Fatalf("unexpected lead split request: %+v", leadReq)
 	}
 	record, err := paths.RegisterProject(root)
 	if err != nil {
@@ -54,6 +61,9 @@ func TestStartInManualTabs(testingContext *testing.T) {
 	spawned, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: session.ID, WindowID: first.ID, Member: "coder"})
 	if err != nil {
 		testingContext.Fatal(err)
+	}
+	if got := client.requests[len(client.requests)-1]; got.AnchorBlock != started[0].ID || got.Direction != "right" {
+		testingContext.Fatalf("expected worker anchored to lead, got %+v", got)
 	}
 	started = append(started, spawned.Block)
 	second, err := scheduler.Start(other.ID, root, []string{"@coder"})
@@ -64,6 +74,9 @@ func TestStartInManualTabs(testingContext *testing.T) {
 		testingContext.Fatal("changed existing panes")
 	}
 	for _, request := range client.requests {
+		if len(request.Command) >= 2 && request.Command[1] == "board" {
+			continue
+		}
 		if !strings.Contains(strings.Join(request.Command, " "), "--dangerously-bypass-approvals-and-sandbox") {
 			testingContext.Fatal("missing Codex full permissions")
 		}
@@ -114,7 +127,7 @@ func TestDelegateLifecycle(testingContext *testing.T) {
 	}
 	report, err := scheduler.Delegate(lead.ID, "@reviewer", "inspect diff", func(id string) error {
 		request := client.requests[len(client.requests)-1]
-		if request.Focus || request.Command[1] != "_worker" || request.Command[3] != "exec" || !strings.Contains(strings.Join(request.Command, " "), "inspect diff") {
+		if request.Focus || request.AnchorBlock != lead.ID || request.Command[1] != "_worker" || request.Command[3] != "exec" || !strings.Contains(strings.Join(request.Command, " "), "inspect diff") {
 			testingContext.Fatal(request)
 		}
 		if err := RunWorker(paths.StateDir, id, []string{os.Args[0], "-test.run=^TestWorkerFixture$"}); err != nil {
@@ -122,8 +135,8 @@ func TestDelegateLifecycle(testingContext *testing.T) {
 		}
 		return client.CloseBlock(id)
 	})
-	if err != nil || report != "review passed" || len(client.Blocks) != 2 {
-		testingContext.Fatal(report, err)
+	if err != nil || report != "review passed" || len(client.Blocks) != 3 {
+		testingContext.Fatal(report, err, len(client.Blocks))
 	}
 	_, err = scheduler.Delegate(lead.ID, "@coder", "fail", func(id string) error { return RunWorker(paths.StateDir, id, []string{root + "/missing", "test"}) })
 	if err == nil {
@@ -205,5 +218,66 @@ func TestPersistentRoom(testingContext *testing.T) {
 			testingContext.Fatal(err)
 		}
 		registry.Close()
+	}
+}
+
+func TestStartBoardOptions(t *testing.T) {
+	root := t.TempDir()
+	paths := config.NewPaths(root+"/cfg", root+"/state")
+	harnesses, err := config.LoadHarnessRegistry("", testLookPath("codex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &splitRecorder{MockClient: rex.NewMockClient()}
+	scheduler := Scheduler{Client: client, Paths: paths, Registry: harnesses}
+	session, _ := client.CreateSession("opts", root)
+	_, a1, _ := client.CreateWindow(session.ID, "w1", root, nil, nil)
+	_, a2, _ := client.CreateWindow(session.ID, "w2", root, nil, nil)
+	_, a3, _ := client.CreateWindow(session.ID, "w3", root, nil, nil)
+
+	if _, err := scheduler.StartWithOptions(a1.ID, root, nil, StartOptions{BoardRatio: 80}); err == nil || len(client.requests) != 0 {
+		t.Fatalf("expected invalid board ratio error with no splits, err=%v reqs=%d", err, len(client.requests))
+	}
+
+	if _, err := scheduler.StartWithOptions(a1.ID, root, nil, StartOptions{NoBoard: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.requests) != 1 || client.requests[0].Direction != "right" {
+		t.Fatalf("expected only lead split with NoBoard=true, got %+v", client.requests)
+	}
+
+	if _, err := scheduler.StartWithOptions(a2.ID, root, nil, StartOptions{BoardRatio: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.requests) != 3 || client.requests[1].Direction != "left" || client.requests[1].Ratio != 20 {
+		t.Fatalf("expected custom ratio 20 board split, got %+v", client.requests)
+	}
+
+	rec, err := paths.RegisterProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamDoc := `---
+version: 1
+layout:
+  mode: sidebar
+  max_panes: 3
+  board: false
+lead: architect
+members:
+  architect:
+    harness: codex
+    role: Lead
+---
+`
+	if err := os.WriteFile(rec.TeamFile, []byte(teamDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := len(client.requests)
+	if _, err := scheduler.Start(a3.ID, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.requests)-before != 1 || client.requests[before].Direction != "right" {
+		t.Fatalf("expected team.md board=false to skip board split, got %+v", client.requests[before:])
 	}
 }

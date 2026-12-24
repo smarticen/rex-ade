@@ -84,6 +84,7 @@ func (s *Scheduler) OpenProject(projectRoot string) (OpenProjectResult, error) {
 // TaskResult describes a newly created task tab and its lead agent block.
 type TaskResult struct {
 	Window      rex.Window
+	BoardBlock  rex.Block
 	LeadBlock   rex.Block
 	LeadCommand []string
 	ContextFile string
@@ -378,8 +379,10 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 	}
 
 	direction := "right"
+	anchorBlock := lead.Block
 	if len(workers) > 0 {
 		direction = "down"
+		anchorBlock = workers[len(workers)-1].ID
 	}
 
 	cwd := opts.WorkDir
@@ -453,14 +456,15 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 	}
 
 	blk, err := s.Client.SplitBlock(rex.SplitRequest{
-		SessionID: opts.SessionID,
-		WindowID:  opts.WindowID,
-		Direction: direction,
-		Label:     alias,
-		Cwd:       cwd,
-		Command:   argv,
-		Env:       env,
-		Focus:     false,
+		SessionID:   opts.SessionID,
+		WindowID:    opts.WindowID,
+		AnchorBlock: anchorBlock,
+		Direction:   direction,
+		Label:       alias,
+		Cwd:         cwd,
+		Command:     argv,
+		Env:         env,
+		Focus:       false,
 	})
 	if err != nil {
 		return SpawnResult{}, err
