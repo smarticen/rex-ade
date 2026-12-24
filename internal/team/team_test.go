@@ -117,3 +117,153 @@ func TestSnapshotAndUndo(t *testing.T) {
 		t.Fatalf("expected reasoning restored to medium, got %q", restored.Members["coder"].Reasoning)
 	}
 }
+
+func TestWorkflowRoundTripAndLayoutBoard(t *testing.T) {
+	reg, err := config.LoadHarnessRegistry("", mockLookPath("codex", "claude"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm, err := DefaultTeam(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tm.Layout.EffectiveBoardRatio() != 22 || !tm.Layout.ShowBoard() {
+		t.Fatalf("unexpected default board config: %+v", tm.Layout)
+	}
+	if len(tm.Workflow) != 5 {
+		t.Fatalf("expected 5 default workflow steps, got %d", len(tm.Workflow))
+	}
+	parsed, err := Parse(tm.Render())
+	if err != nil {
+		t.Fatalf("Parse(Render()) failed: %v", err)
+	}
+	if parsed.Layout.BoardRatio != 22 || !parsed.Layout.ShowBoard() {
+		t.Fatalf("board layout lost on round-trip: %+v", parsed.Layout)
+	}
+	if len(parsed.Workflow) != len(tm.Workflow) {
+		t.Fatalf("workflow count mismatch: got %d want %d", len(parsed.Workflow), len(tm.Workflow))
+	}
+	for i := range tm.Workflow {
+		if parsed.Workflow[i] != tm.Workflow[i] {
+			t.Fatalf("workflow[%d] mismatch: got %+v want %+v", i, parsed.Workflow[i], tm.Workflow[i])
+		}
+	}
+
+	boardOff := false
+	parsed.Layout.Board = &boardOff
+	reparsed, err := Parse(parsed.Render())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparsed.Layout.ShowBoard() {
+		t.Fatalf("expected board=false after round-trip")
+	}
+}
+
+func TestWorkflowArrowAndStructuredParsing(t *testing.T) {
+	doc := `---
+version: 1
+layout:
+  mode: sidebar
+  max_panes: 3
+  board_ratio: 24
+lead: architect
+members:
+  architect:
+    harness: codex
+    role: Lead
+  coder:
+    harness: codex
+    role: Dev
+  reviewer:
+    harness: codex
+    role: Audit
+workflow:
+  - user -> @architect
+  - "@architect → @coder: scope: v1"
+  - coder ↔ reviewer | edge cases
+  - from: @reviewer
+    to: architect
+    via: verdict
+  - from: architect
+    to: coder
+    mode: bidirectional
+    note: sync
+  - architect -> all: status
+---
+
+# Notes
+`
+	tm, err := Parse(doc)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	reg, _ := config.LoadHarnessRegistry("", mockLookPath("codex"))
+	if issues := tm.Validate(reg); len(issues) != 0 {
+		t.Fatalf("expected valid workflow, got %v", issues)
+	}
+	want := []WorkflowStep{
+		{From: "user", To: "architect"},
+		{From: "architect", To: "coder", Label: "scope: v1"},
+		{From: "coder", To: "reviewer", Bidirectional: true, Label: "edge cases"},
+		{From: "reviewer", To: "architect", Label: "verdict"},
+		{From: "architect", To: "coder", Bidirectional: true, Label: "sync"},
+		{From: "architect", To: "all", Label: "status"},
+	}
+	if len(tm.Workflow) != len(want) {
+		t.Fatalf("got %d steps, want %d: %+v", len(tm.Workflow), len(want), tm.Workflow)
+	}
+	for i := range want {
+		if tm.Workflow[i] != want[i] {
+			t.Fatalf("step[%d] = %+v, want %+v", i, tm.Workflow[i], want[i])
+		}
+	}
+}
+
+func TestWorkflowValidationAndFallback(t *testing.T) {
+	reg, _ := config.LoadHarnessRegistry("", mockLookPath("codex"))
+	doc := `---
+version: 1
+layout:
+  mode: sidebar
+  max_panes: 3
+  board_ratio: 60
+lead: architect
+members:
+  architect:
+    harness: codex
+  coder:
+    harness: codex
+  reviewer:
+    harness: codex
+workflow:
+  - ghost -> coder
+  - coder -> coder
+  - architect <-> all
+  - all -> coder
+---
+`
+	tm, err := Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issues := tm.Validate(reg)
+	joined := ""
+	for _, iss := range issues {
+		joined += iss.String() + "\n"
+	}
+	for _, want := range []string{"layout.board_ratio", "ghost", "self-loop", "bidirectional workflow cannot target 'all'", "'all' cannot be a workflow source"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected validation issue containing %q, got:\n%s", want, joined)
+		}
+	}
+
+	tm.Workflow = nil
+	steps, inferred := tm.EffectiveWorkflow()
+	if !inferred || len(steps) != 4 {
+		t.Fatalf("expected 4 inferred steps, got inferred=%t steps=%+v", inferred, steps)
+	}
+	if steps[0].From != "user" || steps[0].To != "architect" || !steps[3].Bidirectional {
+		t.Fatalf("unexpected inferred workflow: %+v", steps)
+	}
+}

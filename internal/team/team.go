@@ -12,11 +12,123 @@ import (
 	"github.com/smarticen/rex-ade/internal/config"
 )
 
-// LayoutConfig controls pane concurrency and worktree defaults for a project's ADE session.
+// LayoutConfig controls pane concurrency, workflow board, and worktree defaults for a project's ADE session.
 type LayoutConfig struct {
 	Mode            string // "sidebar" (default) | "tabs"
 	MaxPanes        int    // max concurrent sidebar worker panes (default 3)
 	DefaultWorktree bool   // whether new tasks create git worktrees by default
+	Board           *bool  // nil defaults to true (show leftmost workflow pane on start)
+	BoardRatio      int    // width percentage of leftmost workflow pane (0 defaults to 22; range 10..45)
+}
+
+// ShowBoard reports whether rex-ade start should open the leftmost collaboration workflow pane.
+func (l LayoutConfig) ShowBoard() bool {
+	if l.Board == nil {
+		return true
+	}
+	return *l.Board
+}
+
+// EffectiveBoardRatio returns the workflow pane width percentage, defaulting to 22.
+func (l LayoutConfig) EffectiveBoardRatio() int {
+	if l.BoardRatio <= 0 {
+		return 22
+	}
+	return l.BoardRatio
+}
+
+// WorkflowStep describes a standardized collaboration route between user/members in team.md.
+type WorkflowStep struct {
+	From          string // "user" | member name
+	To            string // "user" | "all" | member name
+	Bidirectional bool   // true for <->, false for ->
+	Label         string // optional concise collaboration description
+}
+
+// Format renders a WorkflowStep in canonical arrow syntax.
+func (w WorkflowStep) Format() string {
+	arrow := " -> "
+	if w.Bidirectional {
+		arrow = " <-> "
+	}
+	out := w.From + arrow + w.To
+	if w.Label != "" {
+		out += ": " + w.Label
+	}
+	return out
+}
+
+func normalizeEndpoint(raw string) string {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "@")
+	if strings.EqualFold(s, "user") {
+		return "user"
+	}
+	if strings.EqualFold(s, "all") {
+		return "all"
+	}
+	return s
+}
+
+// ParseWorkflowStep parses arrow syntax such as "architect -> coder: assign & scope"
+// or "coder <-> reviewer: discuss & review" (supports ->, <->, →, ↔ and optional : or | label).
+func ParseWorkflowStep(raw string) (WorkflowStep, error) {
+	s := strings.TrimSpace(unquoteYAML(raw))
+	if s == "" {
+		return WorkflowStep{}, fmt.Errorf("empty workflow step")
+	}
+
+	var arrow string
+	var bidir bool
+	idx := -1
+	for _, cand := range []struct {
+		sym   string
+		bidir bool
+	}{
+		{"<->", true},
+		{"↔", true},
+		{"->", false},
+		{"→", false},
+	} {
+		if pos := strings.Index(s, cand.sym); pos >= 0 {
+			arrow = cand.sym
+			bidir = cand.bidir
+			idx = pos
+			break
+		}
+	}
+	if idx < 0 {
+		return WorkflowStep{}, fmt.Errorf("invalid workflow step %q: expected '->' or '<->'", raw)
+	}
+
+	from := normalizeEndpoint(s[:idx])
+	rhs := strings.TrimSpace(s[idx+len(arrow):])
+	toRaw := rhs
+	label := ""
+
+	sepIdx := -1
+	for i := 0; i < len(rhs); i++ {
+		if rhs[i] == ':' || rhs[i] == '|' {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx >= 0 {
+		toRaw = rhs[:sepIdx]
+		label = strings.TrimSpace(rhs[sepIdx+1:])
+	}
+	to := normalizeEndpoint(toRaw)
+	if from == "" || to == "" {
+		return WorkflowStep{}, fmt.Errorf("invalid workflow step %q: missing endpoint", raw)
+	}
+	if strings.ContainsAny(from, " \t") || strings.ContainsAny(to, " \t") {
+		return WorkflowStep{}, fmt.Errorf("invalid workflow step %q: endpoint cannot contain spaces", raw)
+	}
+	return WorkflowStep{
+		From:          from,
+		To:            to,
+		Bidirectional: bidir,
+		Label:         label,
+	}, nil
 }
 
 // Member defines a configurable agent role in team.md.
@@ -35,11 +147,61 @@ type Member struct {
 
 // Team represents a parsed local team.md (YAML frontmatter + Markdown collaboration protocol).
 type Team struct {
-	Version int
-	Layout  LayoutConfig
-	Lead    string
-	Members map[string]Member
-	Body    string // Markdown collaboration guidelines readable by lead & worker agents
+	Version  int
+	Layout   LayoutConfig
+	Lead     string
+	Members  map[string]Member
+	Workflow []WorkflowStep
+	Body     string // Markdown collaboration guidelines readable by lead & worker agents
+}
+
+// EffectiveWorkflow returns the explicit workflow steps from team.md, or synthesizes
+// a sensible default collaboration flow (returning inferred=true) when none are defined.
+func (t *Team) EffectiveWorkflow() ([]WorkflowStep, bool) {
+	if len(t.Workflow) > 0 {
+		out := make([]WorkflowStep, len(t.Workflow))
+		copy(out, t.Workflow)
+		return out, false
+	}
+	var steps []WorkflowStep
+	if t.Lead != "" {
+		steps = append(steps, WorkflowStep{
+			From:  "user",
+			To:    t.Lead,
+			Label: "requirements",
+		})
+	}
+	names := make([]string, 0, len(t.Members))
+	for name := range t.Members {
+		if name != t.Lead {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	if t.Lead != "" {
+		for _, name := range names {
+			label := strings.TrimSpace(t.Members[name].Role)
+			if label == "" {
+				label = "collaborate"
+			}
+			steps = append(steps, WorkflowStep{
+				From:  t.Lead,
+				To:    name,
+				Label: label,
+			})
+		}
+	}
+	if _, hasCoder := t.Members["coder"]; hasCoder {
+		if _, hasReviewer := t.Members["reviewer"]; hasReviewer {
+			steps = append(steps, WorkflowStep{
+				From:          "coder",
+				To:            "reviewer",
+				Bidirectional: true,
+				Label:         "discuss & review",
+			})
+		}
+	}
+	return steps, true
 }
 
 // DefaultTeam constructs a valid Team using only harnesses actually installed on the local machine.
@@ -69,6 +231,7 @@ func DefaultTeam(reg *config.HarnessRegistry) (*Team, error) {
 			Mode:            "sidebar",
 			MaxPanes:        3,
 			DefaultWorktree: false,
+			BoardRatio:      22,
 		},
 		Lead: "architect",
 		Members: map[string]Member{
@@ -103,6 +266,13 @@ func DefaultTeam(reg *config.HarnessRegistry) (*Team, error) {
 				Readonly:   true,
 				Role:       "代码评审与边界问题审计",
 			},
+		},
+		Workflow: []WorkflowStep{
+			{From: "user", To: "architect", Label: "requirements & delivery"},
+			{From: "architect", To: "coder", Label: "assign & scope"},
+			{From: "architect", To: "reviewer", Label: "review criteria"},
+			{From: "coder", To: "reviewer", Bidirectional: true, Label: "discuss & review"},
+			{From: "reviewer", To: "architect", Label: "review verdict"},
 		},
 		Body: DefaultBody(),
 	}
@@ -174,6 +344,37 @@ func Parse(content string) (*Team, error) {
 		indent := countLeadingSpaces(clean)
 		trimmed := strings.TrimSpace(clean)
 
+		if section == "workflow" && indent >= 2 {
+			if strings.HasPrefix(trimmed, "- ") {
+				item := strings.TrimSpace(trimmed[2:])
+				if key, val, ok := parseWorkflowField(item); ok {
+					step := WorkflowStep{}
+					if err := applyWorkflowField(&step, key, val, lineNo); err != nil {
+						return nil, err
+					}
+					t.Workflow = append(t.Workflow, step)
+				} else {
+					step, err := ParseWorkflowStep(item)
+					if err != nil {
+						return nil, fmt.Errorf("line %d: %w", lineNo, err)
+					}
+					t.Workflow = append(t.Workflow, step)
+				}
+				continue
+			}
+			if indent >= 4 && len(t.Workflow) > 0 {
+				key, val, ok := parseWorkflowField(trimmed)
+				if !ok {
+					return nil, fmt.Errorf("line %d: invalid workflow field %q", lineNo, trimmed)
+				}
+				if err := applyWorkflowField(&t.Workflow[len(t.Workflow)-1], key, val, lineNo); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return nil, fmt.Errorf("line %d: expected '- from -> to' item in workflow", lineNo)
+		}
+
 		colon := strings.IndexByte(trimmed, ':')
 		if colon < 0 {
 			return nil, fmt.Errorf("line %d: expected 'key: value' in frontmatter", lineNo)
@@ -199,6 +400,8 @@ func Parse(content string) (*Team, error) {
 				section = "layout"
 			case "members":
 				section = "members"
+			case "workflow":
+				section = "workflow"
 			default:
 				section = ""
 			}
@@ -220,6 +423,18 @@ func Parse(content string) (*Team, error) {
 						return nil, fmt.Errorf("line %d: invalid bool for default_worktree", lineNo)
 					}
 					t.Layout.DefaultWorktree = b
+				case "board":
+					b, err := strconv.ParseBool(unquoteYAML(val))
+					if err != nil {
+						return nil, fmt.Errorf("line %d: invalid bool for board", lineNo)
+					}
+					t.Layout.Board = &b
+				case "board_ratio":
+					n, err := strconv.Atoi(unquoteYAML(val))
+					if err != nil {
+						return nil, fmt.Errorf("line %d: invalid int for board_ratio", lineNo)
+					}
+					t.Layout.BoardRatio = n
 				}
 			case "members":
 				currentMember = strings.TrimPrefix(key, "@")
@@ -268,6 +483,48 @@ func Parse(content string) (*Team, error) {
 	return t, nil
 }
 
+func parseWorkflowField(s string) (string, string, bool) {
+	colon := strings.IndexByte(s, ':')
+	if colon < 0 {
+		return "", "", false
+	}
+	key := strings.TrimSpace(s[:colon])
+	switch key {
+	case "from", "to", "label", "via", "note", "bidirectional", "mode":
+		return key, strings.TrimSpace(s[colon+1:]), true
+	default:
+		return "", "", false
+	}
+}
+
+func applyWorkflowField(step *WorkflowStep, key, val string, lineNo int) error {
+	v := unquoteYAML(val)
+	switch key {
+	case "from":
+		step.From = normalizeEndpoint(v)
+	case "to":
+		step.To = normalizeEndpoint(v)
+	case "label", "via", "note":
+		step.Label = v
+	case "bidirectional":
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("line %d: invalid bool for bidirectional", lineNo)
+		}
+		step.Bidirectional = b
+	case "mode":
+		switch strings.ToLower(v) {
+		case "bidirectional", "both", "<->", "↔":
+			step.Bidirectional = true
+		case "directed", "oneway", "one-way", "->", "→":
+			step.Bidirectional = false
+		default:
+			return fmt.Errorf("line %d: invalid workflow mode %q", lineNo, v)
+		}
+	}
+	return nil
+}
+
 // Render serializes Team back to a clean team.md string preserving the Markdown body.
 func (t *Team) Render() string {
 	var sb strings.Builder
@@ -288,6 +545,12 @@ func (t *Team) Render() string {
 	fmt.Fprintf(&sb, "  mode: %s\n", mode)
 	fmt.Fprintf(&sb, "  max_panes: %d\n", maxPanes)
 	fmt.Fprintf(&sb, "  default_worktree: %t\n", t.Layout.DefaultWorktree)
+	if t.Layout.Board != nil && !*t.Layout.Board {
+		sb.WriteString("  board: false\n")
+	}
+	if t.Layout.BoardRatio > 0 {
+		fmt.Fprintf(&sb, "  board_ratio: %d\n", t.Layout.BoardRatio)
+	}
 	fmt.Fprintf(&sb, "lead: %s\n", t.Lead)
 	sb.WriteString("members:\n")
 
@@ -337,6 +600,12 @@ func (t *Team) Render() string {
 			fmt.Fprintf(&sb, "    role: %s\n", m.Role)
 		}
 	}
+	if len(t.Workflow) > 0 {
+		sb.WriteString("workflow:\n")
+		for _, step := range t.Workflow {
+			fmt.Fprintf(&sb, "  - %s\n", strconv.Quote(step.Format()))
+		}
+	}
 	sb.WriteString("---\n\n")
 	sb.WriteString(strings.TrimLeft(t.Body, "\n"))
 	if !strings.HasSuffix(t.Body, "\n") {
@@ -368,6 +637,12 @@ func (t *Team) Validate(reg *config.HarnessRegistry) []ValidationIssue {
 		issues = append(issues, ValidationIssue{
 			Field:   "layout.max_panes",
 			Message: fmt.Sprintf("must be between 1 and 12, got %d", t.Layout.MaxPanes),
+		})
+	}
+	if t.Layout.BoardRatio != 0 && (t.Layout.BoardRatio < 10 || t.Layout.BoardRatio > 45) {
+		issues = append(issues, ValidationIssue{
+			Field:   "layout.board_ratio",
+			Message: fmt.Sprintf("must be between 10 and 45, got %d", t.Layout.BoardRatio),
 		})
 	}
 	if len(t.Members) == 0 {
@@ -438,6 +713,32 @@ func (t *Team) Validate(reg *config.HarnessRegistry) []ValidationIssue {
 				Field:   prefix + ".worktree",
 				Message: fmt.Sprintf("must be inherit or isolated, got %q", m.Worktree),
 			})
+		}
+	}
+
+	for i, step := range t.Workflow {
+		prefix := fmt.Sprintf("workflow[%d]", i)
+		if step.From == "" {
+			issues = append(issues, ValidationIssue{Field: prefix + ".from", Message: "source endpoint is required"})
+		} else if step.From == "all" {
+			issues = append(issues, ValidationIssue{Field: prefix + ".from", Message: "'all' cannot be a workflow source"})
+		} else if step.From != "user" {
+			if _, ok := t.Members[step.From]; !ok {
+				issues = append(issues, ValidationIssue{Field: prefix + ".from", Message: fmt.Sprintf("member %q is not defined in members", step.From)})
+			}
+		}
+		if step.To == "" {
+			issues = append(issues, ValidationIssue{Field: prefix + ".to", Message: "target endpoint is required"})
+		} else if step.To != "user" && step.To != "all" {
+			if _, ok := t.Members[step.To]; !ok {
+				issues = append(issues, ValidationIssue{Field: prefix + ".to", Message: fmt.Sprintf("member %q is not defined in members", step.To)})
+			}
+		}
+		if step.From != "" && step.From == step.To {
+			issues = append(issues, ValidationIssue{Field: prefix, Message: fmt.Sprintf("self-loop on %q is not allowed", step.From)})
+		}
+		if step.Bidirectional && step.To == "all" {
+			issues = append(issues, ValidationIssue{Field: prefix, Message: "bidirectional workflow cannot target 'all'"})
 		}
 	}
 	return issues

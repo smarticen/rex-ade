@@ -30,6 +30,7 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
+  board_ratio: 22
 lead: architect
 members:
   architect:
@@ -56,6 +57,11 @@ members:
     lifecycle: ephemeral
     readonly: true
     role: Concurrency & edge-case reviewer
+workflow:
+  - "user -> architect: requirements & delivery"
+  - "architect -> backend_dev: assign & scope"
+  - "backend_dev <-> reviewer: discuss & review"
+  - "reviewer -> architect: review verdict"
 ---
 
 # Collaboration Protocol
@@ -63,12 +69,15 @@ members:
 ```
 
 Field constraints:
+- `layout.board`: optional bool (default `true`); controls whether `rex-ade start` opens the leftmost `workflow` pane.
+- `layout.board_ratio`: optional int `10..45` (default `22`); width percentage of the leftmost `workflow` pane.
 - `harness`: must be an installed harness from `rex-ade doctor --json` (`codex`, `claude`, `agy`, `dsh`, `opencode`, `pi`).
 - `reasoning`: `low` | `medium` | `high` | `xhigh`.
 - `permission`: `full` (default, no approval prompts) | `auto` | `readonly`.
 - `lifecycle`: `teammate` (long-lived) | `ephemeral` (eligible after explicit completion and safe status).
 - `worktree`: `inherit` | `isolated`.
 - `repo`: optional relative subdirectory in multi-repo workspaces.
+- `workflow`: optional list of collaboration edges rendered live in the leftmost `workflow` pane (`"from -> to: label"`, `"a <-> b: label"`, or structured `from`/`to`/`label`/`bidirectional`). Endpoints must be `user`, `all` (target only, directed only), or a defined member name; self-loops are rejected.
 
 Always validate after writing or editing `$REX_ADE_TEAM_FILE` (this also records a rollback snapshot):
 ```bash

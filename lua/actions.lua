@@ -21,10 +21,12 @@ function M.register(cfg)
   action("ade_open", "ADE: Open Project", { "open" })
   action("ade_team", "ADE: Edit Team", { "team", "edit" })
   action("ade_status", "ADE: Status", { "status" })
+  action("ade_board", "ADE: Team Workflow", { "board" })
   local keys = cfg.keybindings or {}
   if keys.open_project then rex.bind(keys.open_project, "ade_open") end
   if keys.edit_team then rex.bind(keys.edit_team, "ade_team") end
   if keys.status then rex.bind(keys.status, "ade_status") end
+  if keys.board then rex.bind(keys.board, "ade_board") end
 end
 
 return M

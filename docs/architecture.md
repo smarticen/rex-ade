@@ -1,6 +1,6 @@
 # 协作架构
 
-[使用指南](usage.md) · [源码入口](../cmd/rex-ade/main.go)
+[返回中文首页](../README.zh-CN.md) · [使用指南](usage.md) · [源码入口](../cmd/rex-ade/main.go)
 
 ```mermaid
 sequenceDiagram
@@ -22,7 +22,7 @@ sequenceDiagram
 
 ## 身份与生命周期
 
-手动创建的窗口是协作边界。调度器以会话、窗口和 Block ID 标识已登记成员。别名供人和 Agent 寻址。协调者负责分工，各成员都可直接发送消息。任务完成和程序空闲分别记录，完成一轮不会清空长驻成员的上下文。
+手动创建的窗口是协作边界。调度器以会话、窗口和 Block ID 标识已登记成员。`rex-ade start` 会先在锚点左侧按 `layout.board_ratio` 拆分窄宽度的 `workflow` 窗格运行 `rex-ade board`（不计入 `max_panes`，也不加入消息成员表），再在右侧拆分协调者；后续成员窗格显式锚定在协调者或上一个成员窗格上，避免切分左侧流程面板。别名供人和 Agent 寻址。协调者负责分工，各成员都可直接发送消息。任务完成和程序空闲分别记录，完成一轮不会清空长驻成员的上下文。
 
 ## 消息路径
 
@@ -32,10 +32,12 @@ sequenceDiagram
 
 | 路径 | 职责 |
 | --- | --- |
-| [cmd/rex-ade](../cmd/rex-ade) | 参数、状态和生命周期命令 |
-| [internal/layout](../internal/layout) | 团队启动、窗格复用与 Worktree |
-| [internal/rex](../internal/rex) | Rex CLI 适配与模拟客户端 |
+| [assets.go](../assets.go) | 内嵌 Lua 插件、状态钩子、Skill 与默认团队模板 |
+| [cmd/rex-ade](../cmd/rex-ade) | 参数、`setup`、`board`、状态和生命周期命令 |
+| [internal/board](../internal/board) | 仓库/成员/协作流程快照采集、窄宽度 CJK 渲染与实时监听 |
+| [internal/layout](../internal/layout) | 团队启动、左侧流程面板与成员窗格锚定、Worktree |
+| [internal/rex](../internal/rex) | Rex CLI 适配（含 `-b`/`--ratio` 与兼容回退）与模拟客户端 |
 | [internal/mailbox](../internal/mailbox) | 私聊、广播和投递 |
 | [internal/state](../internal/state) | 文件锁和原子快照 |
-| [internal/config](../internal/config) 与 [internal/team](../internal/team) | 路径、CLI 参数、团队校验 |
+| [internal/config](../internal/config) 与 [internal/team](../internal/team) | 路径、CLI 参数、`workflow` 规范解析与团队校验 |
 | [lua](../lua) 与 [skill](../skill) | Rex 动作、事件和协作指令 |
