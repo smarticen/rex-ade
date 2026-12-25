@@ -83,9 +83,10 @@ func TestStartInManualTabs(testingContext *testing.T) {
 	_, other, _ := client.CreateWindow(session.ID, "two", root, nil, nil)
 	_ = client.SetBlockLabel(anchor.ID, "shell")
 	_ = client.SetBlockLabel(other.ID, "shell")
-	// Without --team, pre-spawning roles on a blank task tab must fail with no panes opened.
-	if _, err := scheduler.Start(anchor.ID, root, []string{"@unknown"}); err == nil || len(client.Blocks) != 2 {
-		testingContext.Fatal("expected blank tab pre-spawn error without opening panes")
+	// Without project/session team.md or --team, pre-spawning roles must fail with no panes opened
+	// and mention the default project team path.
+	if _, err := scheduler.Start(anchor.ID, root, []string{"@unknown"}); err == nil || !strings.Contains(err.Error(), paths.ProjectTeamFilePath(config.ProjectKey(root))) || len(client.Blocks) != 2 {
+		testingContext.Fatalf("expected blank tab pre-spawn error mentioning project team path without opening panes, err=%v blocks=%d", err, len(client.Blocks))
 	}
 	started, err := scheduler.Start(anchor.ID, root, nil)
 	if err != nil || len(started) != 1 {
@@ -102,15 +103,16 @@ func TestStartInManualTabs(testingContext *testing.T) {
 	}
 	leadReq, boardReq := client.requests[0], client.requests[1]
 	leadCmdJoined := strings.Join(leadReq.Command, " ")
-	if leadReq.Direction != "left" || leadReq.Ratio != 72 || leadReq.AnchorBlock != anchor.ID || !leadReq.Focus || !strings.Contains(leadCmdJoined, "blank Rex group chat tab") || !strings.Contains(leadCmdJoined, "SKILL.md") || strings.Contains(leadCmdJoined, "Workflow:") || !strings.Contains(leadCmdJoined, "NEVER send user-facing status summaries or spawn/ready announcements") {
+	if leadReq.Direction != "left" || leadReq.Ratio != 72 || leadReq.AnchorBlock != anchor.ID || !leadReq.Focus || !strings.Contains(leadCmdJoined, "blank Rex group chat tab") || !strings.Contains(leadCmdJoined, "Default project team file:") || !strings.Contains(leadCmdJoined, "SKILL.md") || strings.Contains(leadCmdJoined, "Workflow:") || !strings.Contains(leadCmdJoined, "NEVER send user-facing status summaries or spawn/ready announcements") {
 		testingContext.Fatalf("unexpected blank lead split request: %+v", leadReq)
 	}
-	taskTeamFile := leadReq.Env["REX_ADE_TEAM_FILE"]
-	if taskTeamFile == "" {
-		testingContext.Fatalf("expected REX_ADE_TEAM_FILE in lead env, got %+v", leadReq.Env)
+	projectTeamFile := leadReq.Env["REX_ADE_PROJECT_TEAM_FILE"]
+	taskTeamFile := leadReq.Env["REX_ADE_TASK_TEAM_FILE"]
+	if leadReq.Env["REX_ADE_TEAM_FILE"] != projectTeamFile || projectTeamFile == "" || taskTeamFile == "" || projectTeamFile == taskTeamFile || leadReq.Env["REX_ADE_TEAM_SCOPE"] != "project" {
+		testingContext.Fatalf("unexpected team env vars on blank start: %+v", leadReq.Env)
 	}
-	if boardReq.Direction != "left" || boardReq.Ratio != 16 || boardReq.AnchorBlock != started[0].ID || boardReq.Focus || boardReq.Label != "workflow" || len(boardReq.Command) < 2 || boardReq.Command[1] != "board" || !strings.Contains(strings.Join(boardReq.Command, " "), "--team-file "+taskTeamFile) {
-		testingContext.Fatalf("unexpected board split request: %+v", boardReq)
+	if boardReq.Direction != "left" || boardReq.Ratio != 16 || boardReq.AnchorBlock != started[0].ID || boardReq.Focus || boardReq.Label != "workflow" || len(boardReq.Command) < 2 || boardReq.Command[1] != "board" || strings.Contains(strings.Join(boardReq.Command, " "), "--team-file") {
+		testingContext.Fatalf("unexpected board split request (should resolve dynamically without --team-file): %+v", boardReq)
 	}
 	if _, exists := client.Blocks[anchor.ID]; exists {
 		testingContext.Fatalf("expected launcher shell %s to be closed by default", anchor.ID)
@@ -127,11 +129,11 @@ func TestStartInManualTabs(testingContext *testing.T) {
 	if err != nil {
 		testingContext.Fatal(err)
 	}
-	// Before team.md is authored, spawning must fail cleanly.
-	if _, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: session.ID, WindowID: first.ID, Member: "coder"}); err == nil {
-		testingContext.Fatal("expected spawn to fail before team.md is authored")
+	// Before any team.md is authored, spawning must fail cleanly mentioning both project and session paths.
+	if _, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: session.ID, WindowID: first.ID, Member: "coder"}); err == nil || !strings.Contains(err.Error(), projectTeamFile) || !strings.Contains(err.Error(), taskTeamFile) {
+		testingContext.Fatalf("expected spawn error mentioning both project and session paths, got: %v", err)
 	}
-	// Simulate @lead authoring this tab's isolated team.md.
+	// Simulate @lead authoring a session-only team.md for the first tab.
 	writeTaskTeamDoc(testingContext, taskTeamFile, "lead", "")
 
 	resizesBeforeSpawn := len(client.Resizes)
@@ -148,30 +150,36 @@ func TestStartInManualTabs(testingContext *testing.T) {
 	}
 	started = append(started, spawned.Block)
 
-	// A second tab in the same project still starts as an isolated blank group chat.
+	// Because only tab 1's session team.md exists (no project team.md), a second tab still starts blank
+	// with its own distinct session override path.
 	beforeSecond := len(client.requests)
 	secondBlank, err := scheduler.Start(other.ID, root, nil)
 	if err != nil || len(secondBlank) != 1 || secondBlank[0].Label != "@lead" {
 		testingContext.Fatalf("expected isolated blank second tab, got %+v err=%v", secondBlank, err)
 	}
-	secondTeamFile := client.requests[beforeSecond].Env["REX_ADE_TEAM_FILE"]
-	if secondTeamFile == "" || secondTeamFile == taskTeamFile {
-		testingContext.Fatalf("expected distinct per-task team file, first=%q second=%q", taskTeamFile, secondTeamFile)
+	secondTaskTeamFile := client.requests[beforeSecond].Env["REX_ADE_TASK_TEAM_FILE"]
+	if secondTaskTeamFile == "" || secondTaskTeamFile == taskTeamFile {
+		testingContext.Fatalf("expected distinct session team file, first=%q second=%q", taskTeamFile, secondTaskTeamFile)
 	}
 	if _, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: session.ID, WindowID: secondBlank[0].WindowID, Member: "coder"}); err == nil {
-		testingContext.Fatal("expected second blank tab not to inherit first tab's team.md")
+		testingContext.Fatal("expected second blank tab not to inherit first tab's session-level team.md")
 	}
 	if _, exists := client.Blocks[other.ID]; exists {
 		testingContext.Fatalf("expected launcher shell %s to be closed by default", other.ID)
 	}
 
-	// Explicit --team allows pre-spawning members in a new tab.
+	// Explicit --team allows pre-spawning members in a new tab and pins --team-file on board.
 	_, third, _ := client.CreateWindow(session.ID, "three", root, nil, nil)
 	explicitTeamFile := filepath.Join(root, "explicit-team.md")
 	writeTaskTeamDoc(testingContext, explicitTeamFile, "architect", "")
+	beforeThird := len(client.requests)
 	thirdStarted, err := scheduler.StartWithOptions(third.ID, root, []string{"@coder"}, StartOptions{TeamFile: explicitTeamFile})
 	if err != nil || len(thirdStarted) != 2 {
 		testingContext.Fatalf("expected explicit --team start to launch lead + coder, got %+v err=%v", thirdStarted, err)
+	}
+	thirdBoardReq := client.requests[beforeThird+1]
+	if !strings.Contains(strings.Join(thirdBoardReq.Command, " "), "--team-file "+explicitTeamFile) {
+		testingContext.Fatalf("expected explicit --team to pass --team-file to board, got %+v", thirdBoardReq)
 	}
 	if len(client.Windows) != 3 || len(client.Sessions) != 1 {
 		testingContext.Fatal("changed windows or sessions unexpectedly")
@@ -474,5 +482,102 @@ members:
 	fullCmd := strings.Join(fullRes.Command, " ")
 	if strings.Contains(fullCmd, "--add-dir") {
 		t.Fatalf("expected full agy spawn not to include --add-dir, got: %s", fullCmd)
+	}
+}
+
+func TestStartReusesProjectTeamAndDynamicSessionOverrideSpawn(t *testing.T) {
+	root := t.TempDir()
+	paths := config.NewPaths(filepath.Join(root, "cfg"), filepath.Join(root, "state"))
+	reg, err := config.LoadHarnessRegistry("", testLookPath("codex", "claude"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := paths.RegisterProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectTeamFile := paths.ProjectTeamFilePath(rec.Key)
+	writeTaskTeamDoc(t, projectTeamFile, "architect", "")
+
+	client := &splitRecorder{MockClient: rex.NewMockClient()}
+	sched := Scheduler{Client: client, Paths: paths, Registry: reg}
+	ses, _ := client.CreateSession("proj-reuse", root)
+	win, anchor, _ := client.CreateWindow(ses.ID, "tab1", root, nil, nil)
+	_ = client.SetBlockLabel(anchor.ID, "shell")
+
+	// Without --team, start automatically loads project-level team.md and allows pre-spawning roles.
+	started, err := sched.Start(anchor.ID, root, []string{"@coder"})
+	if err != nil || len(started) != 2 {
+		t.Fatalf("expected project team start with @architect + @coder, got started=%+v err=%v", started, err)
+	}
+	if started[0].Label != "@architect" || started[1].Label != "@coder" {
+		t.Fatalf("unexpected started labels: %+v", started)
+	}
+
+	leadReq := client.requests[0]
+	sessionTeamFile := leadReq.Env["REX_ADE_TASK_TEAM_FILE"]
+	if leadReq.Env["REX_ADE_TEAM_FILE"] != projectTeamFile || leadReq.Env["REX_ADE_PROJECT_TEAM_FILE"] != projectTeamFile || leadReq.Env["REX_ADE_TEAM_SCOPE"] != "project" || sessionTeamFile == "" || sessionTeamFile == projectTeamFile {
+		t.Fatalf("unexpected project-team lead env: %+v", leadReq.Env)
+	}
+	leadCmd := strings.Join(leadReq.Command, " ")
+	if !strings.Contains(leadCmd, "Available:") || !strings.Contains(leadCmd, "Team file (project-level):") || !strings.Contains(leadCmd, "Workflow:") {
+		t.Fatalf("expected roster prompt with project-level team file, got: %s", leadCmd)
+	}
+
+	// Verify Task.TeamFile in registry stores the session-level path, NOT projectTeamFile.
+	store, err := state.Open(paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := store.FindTaskByWindow(ses.ID, win.ID)
+	store.Close()
+	if task == nil || task.TeamFile != sessionTeamFile {
+		t.Fatalf("expected Task.TeamFile to hold session path %q, got %+v", sessionTeamFile, task)
+	}
+
+	// Now create a session-level override mid-session with a new role @qa (without @reviewer).
+	sessionDoc := `---
+version: 1
+layout:
+  mode: sidebar
+  max_panes: 4
+lead: architect
+members:
+  architect:
+    harness: codex
+    model: default
+    reasoning: high
+    permission: full
+    lifecycle: teammate
+    role: Lead
+  qa:
+    harness: claude
+    model: default
+    reasoning: medium
+    permission: full
+    lifecycle: teammate
+    role: Session QA
+---
+`
+	if err := os.WriteFile(sessionTeamFile, []byte(sessionDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dynamic spawn (no explicit TeamFile) must now resolve the session-level file over project-level.
+	qaRes, err := sched.SpawnMember(rec, SpawnOptions{SessionID: ses.ID, WindowID: win.ID, Member: "qa"})
+	if err != nil {
+		t.Fatalf("expected session override spawn @qa to succeed, got err=%v", err)
+	}
+	qaReq := client.requests[len(client.requests)-1]
+	if qaReq.Env["REX_ADE_TEAM_FILE"] != sessionTeamFile || qaReq.Env["REX_ADE_TEAM_SCOPE"] != "session" || qaReq.Env["REX_ADE_PROJECT_TEAM_FILE"] != projectTeamFile {
+		t.Fatalf("expected spawned @qa env to reflect session override, got %+v", qaReq.Env)
+	}
+	if qaRes.Block.Label != "@qa" {
+		t.Fatalf("unexpected @qa block label: %+v", qaRes.Block)
+	}
+
+	// @reviewer only exists in project team.md, so spawning it now must fail because session override is active.
+	if _, err := sched.SpawnMember(rec, SpawnOptions{SessionID: ses.ID, WindowID: win.ID, Member: "reviewer"}); err == nil || !strings.Contains(err.Error(), sessionTeamFile) {
+		t.Fatalf("expected @reviewer spawn to fail against session override %s, got err=%v", sessionTeamFile, err)
 	}
 }

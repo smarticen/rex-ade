@@ -171,7 +171,12 @@ func ProjectKey(projectRoot string) string {
 	return base + "-" + hex.EncodeToString(sum[:])[:6]
 }
 
-// TaskTeamFilePath returns the isolated local team.md path for a single task tab.
+// ProjectTeamFilePath returns the shared project-level team.md path.
+func (p Paths) ProjectTeamFilePath(projectKey string) string {
+	return filepath.Join(p.TeamsDir, projectKey+".md")
+}
+
+// TaskTeamFilePath returns the isolated session/task-level team.md path for a single task tab.
 func (p Paths) TaskTeamFilePath(projectKey, taskID string) string {
 	return filepath.Join(p.TeamsDir, projectKey+"--"+SanitizeSlug(taskID)+".md")
 }

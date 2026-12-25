@@ -12,6 +12,7 @@ import (
 	"github.com/smarticen/rex-ade/internal/rex"
 	"github.com/smarticen/rex-ade/internal/session"
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/team"
 )
 
 // ResumeOptions controls how a closed (or active) task is resumed.
@@ -29,12 +30,12 @@ type ResumeOptions struct {
 
 // ResumePaneResult reports how each pane was restored.
 type ResumePaneResult struct {
-	Alias          string `json:"alias"`
-	Harness        string `json:"harness"`
-	BlockID        string `json:"block_id"`
-	AgentSessionID string `json:"agent_session_id,omitempty"`
-	ResumedChat    bool   `json:"resumed_chat"`
-	FallbackReason string `json:"fallback_reason,omitempty"`
+	Alias          string   `json:"alias"`
+	Harness        string   `json:"harness"`
+	BlockID        string   `json:"block_id"`
+	AgentSessionID string   `json:"agent_session_id,omitempty"`
+	ResumedChat    bool     `json:"resumed_chat"`
+	FallbackReason string   `json:"fallback_reason,omitempty"`
 	Command        []string `json:"-"`
 }
 
@@ -466,6 +467,24 @@ func (s *Scheduler) ResumeTask(opts ResumeOptions) (ResumeResult, error) {
 		return ResumeResult{}, err
 	}
 
+	resolvedTeam, _ := team.Resolve(team.ResolveOptions{
+		Paths:        s.Paths,
+		ProjectKey:   rec.Key,
+		TaskID:       task.ID,
+		TaskTeamFile: task.TeamFile,
+	})
+	projectTeamFile := firstNonEmptyStr(resolvedTeam.ProjectPath, s.Paths.ProjectTeamFilePath(rec.Key))
+	sessionTeamFile := firstNonEmptyStr(resolvedTeam.SessionPath, task.TeamFile, s.Paths.TaskTeamFilePath(rec.Key, task.ID))
+	effectiveTeamFile := firstNonEmptyStr(resolvedTeam.Path, projectTeamFile)
+	effectiveScope := resolvedTeam.EnvScope()
+	pinBoardTeamFile := ""
+	defaultSessionFile := s.Paths.TaskTeamFilePath(rec.Key, task.ID)
+	if task.TeamFile != "" &&
+		filepath.Clean(task.TeamFile) != filepath.Clean(defaultSessionFile) &&
+		filepath.Clean(task.TeamFile) != filepath.Clean(projectTeamFile) {
+		pinBoardTeamFile = task.TeamFile
+	}
+
 	// Build commands for all panes before mutating Rex layout.
 	type plannedPane struct {
 		pane           state.TaskPane
@@ -493,14 +512,17 @@ func (s *Scheduler) ResumeTask(opts ResumeOptions) (ResumeResult, error) {
 			lifecycle = "teammate"
 		}
 		env := map[string]string{
-			"REX_ADE_ROOT":      rec.Root,
-			"REX_ADE_PROJECT":   rec.Key,
-			"REX_ADE_TEAM_FILE": firstNonEmptyStr(task.TeamFile, s.Paths.TaskTeamFilePath(rec.Key, task.ID)),
-			"REX_ADE_SKILL":     s.Paths.SkillFile,
-			"REX_ADE_REPOS":     strings.Join(rec.Repos, ","),
-			"REX_ADE_TASK":      task.ID,
-			"REX_ADE_ROLE":      role,
-			"REX_ADE_LIFECYCLE": lifecycle,
+			"REX_ADE_ROOT":              rec.Root,
+			"REX_ADE_PROJECT":           rec.Key,
+			"REX_ADE_TEAM_FILE":         effectiveTeamFile,
+			"REX_ADE_PROJECT_TEAM_FILE": projectTeamFile,
+			"REX_ADE_TASK_TEAM_FILE":    sessionTeamFile,
+			"REX_ADE_TEAM_SCOPE":        effectiveScope,
+			"REX_ADE_SKILL":             s.Paths.SkillFile,
+			"REX_ADE_REPOS":             strings.Join(rec.Repos, ","),
+			"REX_ADE_TASK":              task.ID,
+			"REX_ADE_ROLE":              role,
+			"REX_ADE_LIFECYCLE":         lifecycle,
 		}
 
 		pp := plannedPane{
@@ -618,7 +640,7 @@ func (s *Scheduler) ResumeTask(opts ResumeOptions) (ResumeResult, error) {
 			return ResumeResult{}, err
 		}
 		if showBoard {
-			boardBlock, err = s.spawnBoardBlock(targetSessionID, targetWindowID, leadBlock.ID, boardRatio, pickBoardLabel(existingBlocks), leadPlan.workDir, leadPlan.env, rec.Root)
+			boardBlock, err = s.spawnBoardBlock(targetSessionID, targetWindowID, leadBlock.ID, boardRatio, pickBoardLabel(existingBlocks), leadPlan.workDir, leadPlan.env, rec.Root, pinBoardTeamFile)
 			if err != nil {
 				_ = s.Client.CloseBlock(leadBlock.ID)
 				return ResumeResult{}, err
@@ -651,7 +673,7 @@ func (s *Scheduler) ResumeTask(opts ResumeOptions) (ResumeResult, error) {
 		_ = s.Client.SetBlockLabel(leadBlock.ID, leadPlan.pane.Alias)
 
 		if showBoard {
-			boardBlock, err = s.spawnBoardBlock(targetSessionID, targetWindowID, leadBlock.ID, boardRatio, "workflow", leadPlan.workDir, leadPlan.env, rec.Root)
+			boardBlock, err = s.spawnBoardBlock(targetSessionID, targetWindowID, leadBlock.ID, boardRatio, "workflow", leadPlan.workDir, leadPlan.env, rec.Root, pinBoardTeamFile)
 			if err != nil {
 				_ = s.Client.CloseWindow(targetWindowID)
 				return ResumeResult{}, err
@@ -822,7 +844,7 @@ func (s *Scheduler) ResumeTask(opts ResumeOptions) (ResumeResult, error) {
 	}, nil
 }
 
-func (s *Scheduler) spawnBoardBlock(sessionID, windowID, anchorID string, ratio int, label, cwd string, env map[string]string, root string) (rex.Block, error) {
+func (s *Scheduler) spawnBoardBlock(sessionID, windowID, anchorID string, ratio int, label, cwd string, env map[string]string, root, pinTeamFile string) (rex.Block, error) {
 	binary, execErr := os.Executable()
 	if execErr != nil || binary == "" {
 		binary = "rex-ade"
@@ -832,8 +854,8 @@ func (s *Scheduler) spawnBoardBlock(sessionID, windowID, anchorID string, ratio 
 		boardEnv[k] = v
 	}
 	boardCmd := []string{binary, "board", "--session", sessionID, "--window", windowID, "--root", root}
-	if tf := env["REX_ADE_TEAM_FILE"]; tf != "" {
-		boardCmd = append(boardCmd, "--team-file", tf)
+	if pinTeamFile != "" {
+		boardCmd = append(boardCmd, "--team-file", pinTeamFile)
 	}
 	return s.Client.SplitBlock(rex.SplitRequest{
 		SessionID:   sessionID,

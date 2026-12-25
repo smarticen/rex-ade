@@ -22,11 +22,11 @@ sequenceDiagram
 
 ## 身份与生命周期
 
-手动创建的窗口是协作边界。调度器以会话、窗口和 Block ID 标识已登记成员。每个任务标签页默认以空白群聊启动，绑定独立的 `team_file`（`~/.config/rex-ade/teams/<project>--<task>.md`），不再使用内置默认团队或项目级共享 `team.md`。`rex-ade start` 会先在锚点左侧拆分默认主控 `@lead`（占据主工作区），再在主控左侧按 `board_ratio`（默认 `16`）拆分窄宽度的 `workflow` 侧边栏运行 `rex-ade board --team-file <taskTeamFile>`（不计入 `max_panes`，不加入消息成员表，初始显示 `@lead` 与 `(no team.md yet)`），最后默认关闭原启动终端（`--keep-shell` 可将其留在最右侧）并通过 `session.resize_pane` 维持比例。后续由 `@lead` 编写 `team.md` 并拉起的成员窗格显式锚定在主控右侧或上一个成员窗格下方，形成 `[ workflow | @lead | 成员列 ]`。别名供人和 Agent 寻址。协调者负责分工，各成员都可直接发送消息。任务完成和程序空闲分别记录，完成一轮不会清空长驻成员的上下文。
+手动创建的窗口是协作边界。调度器以会话、窗口和 Block ID 标识已登记成员。团队配置采用项目级默认（`~/.config/rex-ade/teams/<project>.md`）与会话/任务级覆盖（`~/.config/rex-ade/teams/<project>--<task>.md`）两层结构，由 `internal/team/resolve.go` 统一按「显式文件 > 会话级存在 > 项目级存在 > 项目级默认目标」解析，并向窗格导出 `REX_ADE_TEAM_FILE`、`REX_ADE_PROJECT_TEAM_FILE`、`REX_ADE_TASK_TEAM_FILE` 和 `REX_ADE_TEAM_SCOPE`。`Task.TeamFile` 仅记录会话级绑定路径（或 `--team` 显式路径），避免覆盖项目级语义。`rex-ade start` 会在项目级 `team.md` 存在时直接加载团队（不存在时以空白群聊启动默认主控 `@lead`），先在锚点左侧拆分主控，再在主控左侧按 `board_ratio`（默认 `16`）拆分窄宽度的 `workflow` 侧边栏运行 `rex-ade board`（动态解析并监听项目级与会话级变化，仅在显式 `--team` 时透传 `--team-file`；不计入 `max_panes`，不加入消息成员表），最后默认关闭原启动终端（`--keep-shell` 可将其留在最右侧）并通过 `session.resize_pane` 维持比例。后续拉起的成员窗格显式锚定在主控右侧或上一个成员窗格下方，形成 `[ workflow | 主控 | 成员列 ]`。别名供人和 Agent 寻址。协调者负责分工，各成员都可直接发送消息。任务完成和程序空闲分别记录，完成一轮不会清空长驻成员的上下文。
 
 ## 消息路径
 
-发送端先写本地快照，再检查目标身份、程序状态与引擎 `steer` 能力。`idle`/`done` 时直接投递；支持 steer 的引擎（默认 `codex`、`claude`、`pi`）在 `working` 时默认直接 **steer** 注入终端实现及时纠偏；`blocked`（审批/交互提示）或显式 `--queue` 时按收件人排队等待事件唤醒。发送成功只说明输入已提交，业务完成需要成员反馈。旧版 Rex 的文本与回车分两步发送。异常中断可能产生不确定状态。
+发送端先写本地快照，再检查目标身份、程序状态与引擎 `steer` 能力。`idle`/`done` 时直接投递；支持 steer 的引擎（默认 `codex`、`claude`、`pi`）在 `working` 时默认直接 **steer** 注入终端实现及时纠偏；`blocked`（审批/交互提示）或显式 `--queue` 时按收件人排队等待事件唤醒。文本通过 Rex `block.event` 的 `paste` 事件（bracketed paste）投递，再发送 Enter 提交，避免长消息触发终端 TUI 的 paste-burst 吞掉回车；旧版 Rex 回退到 `rex send`。发送成功只说明输入已提交，业务完成需要成员反馈。异常中断可能产生不确定状态。
 
 ## 代码导航
 

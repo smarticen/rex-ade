@@ -68,6 +68,7 @@ type Snapshot struct {
 	WindowID         string         `json:"window_id,omitempty"`
 	TaskSlug         string         `json:"task_slug,omitempty"`
 	TeamSource       string         `json:"team_source"`
+	TeamScope        string         `json:"team_scope,omitempty"`
 	TeamFile         string         `json:"team_file,omitempty"`
 	TeamError        string         `json:"team_error,omitempty"`
 	WorkflowInferred bool           `json:"workflow_inferred,omitempty"`
@@ -165,15 +166,45 @@ func Collect(opts CollectOptions) Snapshot {
 		}
 	}
 
-	teamFile := opts.TeamFile
-	if teamFile == "" && activeTask != nil && activeTask.TeamFile != "" {
-		teamFile = activeTask.TeamFile
+	projectKey := ""
+	if activeTask != nil && activeTask.Project != "" {
+		projectKey = activeTask.Project
+	} else if root != "" {
+		projectKey = config.ProjectKey(root)
 	}
+	taskID := activeTaskID
+	taskTeamFile := ""
+	if activeTask != nil {
+		taskTeamFile = activeTask.TeamFile
+	}
+	if taskID == "" {
+		for _, a := range tabAgents {
+			if a.TaskID != "" {
+				taskID = a.TaskID
+				break
+			}
+		}
+	}
+	if taskID == "" {
+		taskID = opts.TaskSlug
+	}
+
+	resolved, _ := team.Resolve(team.ResolveOptions{
+		Paths:        opts.Paths,
+		ProjectKey:   projectKey,
+		TaskID:       taskID,
+		TaskTeamFile: taskTeamFile,
+		ExplicitFile: opts.TeamFile,
+	})
+	teamFile := resolved.Path
 	snap.TeamFile = teamFile
 
 	roster, source, teamErr := loadBoardTeam(teamFile)
 	snap.TeamSource = source
 	snap.TeamError = teamErr
+	if source == "team.md" || source == "error" {
+		snap.TeamScope = string(resolved.Scope)
+	}
 
 	if snap.TaskSlug == "" {
 		if activeTask != nil && activeTask.DisplayName() != "" {

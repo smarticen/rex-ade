@@ -1,9 +1,11 @@
 package rex
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -36,12 +38,21 @@ func TestCLIContract(testingContext *testing.T) {
 	if runtime.GOOS == "windows" {
 		testingContext.Skip("POSIX fixture")
 	}
-	path := filepath.Join(testingContext.TempDir(), "rex")
+	origDelay := sendSubmitDelay
+	sendSubmitDelay = 0
+	defer func() { sendSubmitDelay = origDelay }()
+
+	tmp := testingContext.TempDir()
+	path := filepath.Join(tmp, "rex")
+	pasteLog := filepath.Join(tmp, "paste.json")
+	callLog := filepath.Join(tmp, "calls.log")
 	script := `#!/bin/sh
+echo "$*" >> ` + callLog + `
 case "$*" in
  "block inspect -s block:1 block:1 --json") echo '{"session_id":"session:1","block":{"block_id":"block:1","window_id":"window:1","label":"@dev"}}';;
  "block call -s session:1 -b block:1 program_status") echo '{"records":[{"state":"idle"}]}';;
- "send -b block:1 --submit") test "$(cat)" = 'single input';;
+ "api call -s block:1 block.event -") cat > ` + pasteLog + `;;
+ "send-key -b block:1 enter") ;;
  "run --json -s session:1 --cwd /tmp --shell=none -w window:1 --split below --label @dev --focus=false "*" -- codex") echo '{"block_ids":["block:1"]}';;
  *) exit 1;;
 esac
@@ -61,8 +72,158 @@ esac
 	if err := client.SendText(block.ID, "single input", true); err != nil {
 		testingContext.Fatal(err)
 	}
+	rawPaste, err := os.ReadFile(pasteLog)
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	var req blockEventRequest
+	if err := json.Unmarshal(rawPaste, &req); err != nil {
+		testingContext.Fatalf("invalid paste JSON %q: %v", string(rawPaste), err)
+	}
+	if req.BlockID != "block:1" || req.Event.Type != "paste" || req.Event.Payload.Text != "single input" {
+		testingContext.Fatalf("unexpected paste event payload: %+v", req)
+	}
+	calls, err := os.ReadFile(callLog)
+	if err != nil {
+		testingContext.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "api call -s block:1 block.event -\nsend-key -b block:1 enter\n") {
+		testingContext.Fatalf("expected paste followed by send-key enter, got calls:\n%s", string(calls))
+	}
 	if readStatus([]byte(`[{"state":"idle"},{"state":"working"}]`)) != StatusUnknown {
 		testingContext.Fatal("ambiguous status")
+	}
+}
+
+func TestCLISendTextPasteJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	origDelay := sendSubmitDelay
+	sendSubmitDelay = 0
+	defer func() { sendSubmitDelay = origDelay }()
+
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "rex")
+	pasteLog := filepath.Join(tmp, "paste.json")
+	callLog := filepath.Join(tmp, "calls.log")
+	script := `#!/bin/sh
+echo "$*" >> ` + callLog + `
+case "$*" in
+ "api call -s block:42 block.event -") cat > ` + pasteLog + `;;
+ "send-key -b block:42 enter") ;;
+ *) echo "unexpected args: $*" >&2; exit 1;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := CLIClient{Bin: path}
+	longMsg := `[rex-ade msg=m_123 from=@coder reply_cmd="rex-ade reply m_123 <text>"] 已完成 "引号"、'单引号'、反斜杠 C:\tmp\a\b、符号 <&> 以及长段正文：` + strings.Repeat("中文测试1234567890", 40)
+
+	if err := client.SendText("block:42", longMsg, true); err != nil {
+		t.Fatalf("SendText(submit=true) failed: %v", err)
+	}
+	raw, err := os.ReadFile(pasteLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req blockEventRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("json.Unmarshal failed on %q: %v", string(raw), err)
+	}
+	if req.BlockID != "block:42" || req.Event.Type != "paste" || req.Event.Payload.Text != longMsg {
+		t.Fatalf("paste JSON mismatch: got %+v", req)
+	}
+	calls, _ := os.ReadFile(callLog)
+	if got := strings.TrimSpace(string(calls)); got != "api call -s block:42 block.event -\nsend-key -b block:42 enter" {
+		t.Fatalf("unexpected call sequence:\n%s", got)
+	}
+
+	// submit=false sends only the paste event without send-key enter.
+	if err := os.WriteFile(callLog, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SendText("block:42", "draft only", false); err != nil {
+		t.Fatalf("SendText(submit=false) failed: %v", err)
+	}
+	calls, _ = os.ReadFile(callLog)
+	if got := strings.TrimSpace(string(calls)); got != "api call -s block:42 block.event -" {
+		t.Fatalf("expected only paste call when submit=false, got:\n%s", got)
+	}
+}
+
+func TestCLISendTextFallbackToSend(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	origDelay := sendSubmitDelay
+	sendSubmitDelay = 0
+	defer func() { sendSubmitDelay = origDelay }()
+
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "rex-old")
+	sendLog := filepath.Join(tmp, "send.txt")
+	callLog := filepath.Join(tmp, "calls.log")
+	script := `#!/bin/sh
+echo "$*" >> ` + callLog + `
+case "$*" in
+ "api call -s block:9 block.event -")
+   echo "unknown api method: block.event" >&2
+   exit 1
+   ;;
+ "send -b block:9")
+   cat > ` + sendLog + `
+   ;;
+ "send-key -b block:9 enter")
+   ;;
+ *)
+   echo "unexpected args: $*" >&2
+   exit 1
+   ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := CLIClient{Bin: path}
+	body := `回退消息 "quoted" & plain`
+	if err := client.SendText("block:9", body, true); err != nil {
+		t.Fatalf("SendText fallback failed: %v", err)
+	}
+	gotBody, err := os.ReadFile(sendLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBody) != body {
+		t.Fatalf("fallback send stdin = %q, want %q", string(gotBody), body)
+	}
+	calls, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCalls := "api call -s block:9 block.event -\nsend -b block:9\nsend-key -b block:9 enter"
+	if got := strings.TrimSpace(string(calls)); got != wantCalls {
+		t.Fatalf("unexpected fallback call order:\ngot:\n%s\nwant:\n%s", got, wantCalls)
+	}
+
+	// If both block.event and fallback send fail, send-key enter must NOT be called.
+	failPath := filepath.Join(tmp, "rex-fail")
+	failLog := filepath.Join(tmp, "fail-calls.log")
+	failScript := `#!/bin/sh
+echo "$*" >> ` + failLog + `
+exit 1
+`
+	if err := os.WriteFile(failPath, []byte(failScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	failClient := CLIClient{Bin: failPath}
+	if err := failClient.SendText("block:9", body, true); err == nil {
+		t.Fatal("expected error when both block.event and fallback send fail")
+	}
+	failCalls, _ := os.ReadFile(failLog)
+	if strings.Contains(string(failCalls), "send-key") {
+		t.Fatalf("expected send-key not to run after fallback failure, got:\n%s", string(failCalls))
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/smarticen/rex-ade/internal/layout"
 	"github.com/smarticen/rex-ade/internal/rex"
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/team"
 )
 
 func TestInterleavedOptions(testingContext *testing.T) {
@@ -137,21 +139,35 @@ func TestCaptureEnvSession(t *testing.T) {
 	}
 }
 
-func TestResolveTaskTeamFileAndBootstrap(t *testing.T) {
+func TestResolveTeamFileAndMemberSetScopes(t *testing.T) {
 	root := t.TempDir()
-	paths := config.NewPaths(root+"/cfg", root+"/state")
-	client := rex.NewMockClient()
-	ses, _ := client.CreateSession("proj", root)
-	win, blk, _ := client.CreateWindow(ses.ID, "task:t1", root, nil, nil)
+	paths := config.NewPaths(filepath.Join(root, "cfg"), filepath.Join(root, "state"))
+	projectDir := filepath.Join(root, "myproj")
+	if err := os.MkdirAll(filepath.Join(projectDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projectDir, err := config.ResolveProjectRoot(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := paths.RegisterProject(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectTeamFile := paths.ProjectTeamFilePath(rec.Key)
+	sessionTeamFile := paths.TaskTeamFilePath(rec.Key, "t1")
 
-	taskTeamFile := paths.TaskTeamFilePath("proj-abc123", "t1")
+	client := rex.NewMockClient()
+	ses, _ := client.CreateSession(rec.SessionLabel, projectDir)
+	win, blk, _ := client.CreateWindow(ses.ID, "task:t1", projectDir, nil, nil)
+
 	reg, err := state.Open(paths.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	reg.Tasks["t1"] = &state.Task{
-		ID: "t1", Project: "proj-abc123", Root: root, TeamFile: taskTeamFile,
+		ID: "t1", Project: rec.Key, Root: projectDir, TeamFile: sessionTeamFile,
 		SessionID: ses.ID, WindowID: win.ID, Status: state.TaskStatusActive,
 		CreatedAt: now, UpdatedAt: now,
 	}
@@ -161,38 +177,106 @@ func TestResolveTaskTeamFileAndBootstrap(t *testing.T) {
 	}
 	reg.Close()
 
-	// Without env or block, returns error instead of fabricating a project-wide path.
 	t.Setenv("REX_ADE_TEAM_FILE", "")
+	t.Setenv("REX_ADE_PROJECT_TEAM_FILE", "")
+	t.Setenv("REX_ADE_TASK_TEAM_FILE", "")
+	t.Setenv("REX_ADE_PROJECT", "")
+	t.Setenv("REX_ADE_ROOT", "")
+	t.Setenv("REX_ADE_TASK", "")
 	t.Setenv("REX_BLOCK", "")
-	if _, _, err := resolveTaskTeamFile(client, paths, ""); err == nil {
-		t.Fatal("expected error when no task team context is present")
+
+	// Outside a Rex tab: default resolves to project-level path; --scope session fails.
+	key, resolved, err := resolveTeamFile(client, paths, projectDir, "", "")
+	if err != nil || resolved.Path != projectTeamFile || resolved.Scope != team.ScopeProject || resolved.Exists || key != rec.Key {
+		t.Fatalf("unexpected outside-tab project resolution: key=%q res=%+v err=%v", key, resolved, err)
+	}
+	if _, _, err := resolveTeamFile(client, paths, projectDir, "", "session"); err == nil {
+		t.Fatal("expected --scope session outside task tab to fail")
 	}
 
-	// Falls back to active tab's Task.TeamFile via REX_BLOCK.
+	// Inside a Rex tab with neither file existing: default targets project-level path.
 	t.Setenv("REX_BLOCK", blk.ID)
-	key, file, err := resolveTaskTeamFile(client, paths, "")
-	if err != nil || file != taskTeamFile || key != "proj-abc123--t1" {
-		t.Fatalf("unexpected task team resolution: key=%q file=%q err=%v", key, file, err)
-	}
+	t.Setenv("REX_ADE_TEAM_FILE", projectTeamFile)
+	t.Setenv("REX_ADE_PROJECT_TEAM_FILE", projectTeamFile)
+	t.Setenv("REX_ADE_TASK_TEAM_FILE", sessionTeamFile)
 
-	// REX_ADE_TEAM_FILE takes precedence over block lookup.
-	envFile := filepath.Join(root, "override.md")
-	t.Setenv("REX_ADE_TEAM_FILE", envFile)
-	_, file, err = resolveTaskTeamFile(client, paths, "")
-	if err != nil || file != envFile {
-		t.Fatalf("expected REX_ADE_TEAM_FILE override %q, got %q err=%v", envFile, file, err)
-	}
-
-	// loadOrBootstrapTeam creates a minimal lead-only team with no default coder/reviewer.
 	hReg, err := config.LoadHarnessRegistry("", func(bin string) (string, error) {
-		if bin == "codex" {
-			return "/usr/local/bin/codex", nil
+		if bin == "codex" || bin == "claude" {
+			return "/usr/local/bin/" + bin, nil
 		}
 		return "", errors.New("not found")
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Default member set (neither exists, no --scope) writes to project-level team.md.
+	resProj, issues, err := applyTeamMemberSet(client, paths, hReg, teamMemberSetOptions{
+		WorkDir:  projectDir,
+		LeadName: "lead",
+		Name:     "coder",
+		Harness:  "claude",
+		Model:    "default",
+		Role:     "Project Coder",
+	})
+	if err != nil || len(issues) != 0 {
+		t.Fatalf("applyTeamMemberSet (default project) failed: issues=%v err=%v", issues, err)
+	}
+	if resProj.Path != projectTeamFile || resProj.Scope != team.ScopeProject {
+		t.Fatalf("expected default member set to write project team %q, got %+v", projectTeamFile, resProj)
+	}
+	if _, err := os.Stat(projectTeamFile); err != nil {
+		t.Fatalf("expected project team file to exist: %v", err)
+	}
+	if _, err := os.Stat(sessionTeamFile); !os.IsNotExist(err) {
+		t.Fatalf("expected session team file NOT to exist yet, err=%v", err)
+	}
+
+	// --scope session bootstraps & writes to session-level team.md even though project exists.
+	resSess, issues, err := applyTeamMemberSet(client, paths, hReg, teamMemberSetOptions{
+		WorkDir:  projectDir,
+		Scope:    "session",
+		LeadName: "lead",
+		Name:     "qa",
+		Harness:  "codex",
+		Model:    "default",
+		Role:     "Session QA",
+	})
+	if err != nil || len(issues) != 0 {
+		t.Fatalf("applyTeamMemberSet (--scope session) failed: issues=%v err=%v", issues, err)
+	}
+	if resSess.Path != sessionTeamFile || resSess.Scope != team.ScopeSession {
+		t.Fatalf("expected --scope session to write session team %q, got %+v", sessionTeamFile, resSess)
+	}
+
+	// Once session-level exists, default resolution switches to session even though REX_ADE_TEAM_FILE is still projectTeamFile!
+	key, resolved, err = resolveTeamFile(client, paths, projectDir, "", "")
+	if err != nil || resolved.Path != sessionTeamFile || resolved.Scope != team.ScopeSession || !resolved.Exists || key != rec.Key+"--t1" {
+		t.Fatalf("expected session team to take precedence dynamically, key=%q res=%+v err=%v", key, resolved, err)
+	}
+
+	// --scope project still targets project-level file.
+	_, resolved, err = resolveTeamFile(client, paths, projectDir, "", "project")
+	if err != nil || resolved.Path != projectTeamFile || resolved.Scope != team.ScopeProject || !resolved.Exists {
+		t.Fatalf("expected --scope project to target project file, res=%+v err=%v", resolved, err)
+	}
+
+	// --file has highest priority over --scope and existing files.
+	explicitFile := filepath.Join(root, "explicit.md")
+	_, resolved, err = resolveTeamFile(client, paths, projectDir, explicitFile, "project")
+	if err != nil || resolved.Path != explicitFile || resolved.Scope != team.ScopeExplicit {
+		t.Fatalf("expected --file to take highest priority, res=%+v err=%v", resolved, err)
+	}
+
+	// Custom non-standard REX_ADE_TEAM_FILE override still works when no --scope/--file is passed.
+	customEnvFile := filepath.Join(root, "override.md")
+	t.Setenv("REX_ADE_TEAM_FILE", customEnvFile)
+	_, resolved, err = resolveTeamFile(client, paths, projectDir, "", "")
+	if err != nil || resolved.Path != customEnvFile {
+		t.Fatalf("expected custom REX_ADE_TEAM_FILE %q, got %+v err=%v", customEnvFile, resolved, err)
+	}
+
+	// loadOrBootstrapTeam creates a minimal lead-only team with no default coder/reviewer.
 	tm, err := loadOrBootstrapTeam(filepath.Join(root, "missing.md"), "lead", hReg)
 	if err != nil {
 		t.Fatal(err)
@@ -230,4 +314,3 @@ func TestFilterTaskListDefaultsAndFlags(t *testing.T) {
 		t.Fatalf("--status archived expected b-arch, got %+v", gotArchivedOnly)
 	}
 }
-

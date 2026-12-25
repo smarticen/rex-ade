@@ -11,7 +11,9 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/team"
 )
 
 // Scope controls which tasks are visible in the picker.
@@ -35,6 +37,7 @@ const (
 // PickerOptions configures the interactive task picker.
 type PickerOptions struct {
 	Tasks        []*state.Task
+	Paths        config.Paths
 	ProjectRoot  string
 	InitialScope Scope
 	OnRename     func(taskID, newName string) (*state.Task, error)
@@ -87,6 +90,7 @@ type hitButton struct {
 // PickerModel holds the pure state of the interactive task picker.
 type PickerModel struct {
 	tasks       []*state.Task
+	paths       config.Paths
 	projectRoot string
 	scope       Scope
 	query       string
@@ -127,6 +131,7 @@ func NewPickerModel(opts PickerOptions) *PickerModel {
 	}
 	m := &PickerModel{
 		tasks:       tasks,
+		paths:       opts.Paths,
 		projectRoot: opts.ProjectRoot,
 		scope:       opts.InitialScope,
 		onRename:    opts.OnRename,
@@ -1107,12 +1112,7 @@ func (m *PickerModel) renderPreviewPanel(t *state.Task, width, height int) []str
 				}
 				boardState = fmt.Sprintf("on (%d%%)", ratio)
 			}
-			teamState := "blank"
-			if t.TeamFile != "" {
-				if _, err := os.Stat(t.TeamFile); err == nil {
-					teamState = "exists"
-				}
-			}
+			teamState := m.taskTeamState(t)
 			content = append(content, wrapStyle(aMuted, " Layout   ")+truncateWidth("board "+boardState+" · team "+teamState, innerW-10))
 
 			if !t.ClosedAt.IsZero() {
@@ -1179,6 +1179,26 @@ func (m *PickerModel) renderPreviewPanel(t *state.Task, width, height int) []str
 	}
 	out = append(out, wrapStyle(aBorder, "╰"+strings.Repeat("─", innerW)+"╯"))
 	return out
+}
+
+func (m *PickerModel) taskTeamState(t *state.Task) string {
+	if t == nil {
+		return "blank"
+	}
+	projectKey := t.Project
+	if projectKey == "" && t.Root != "" {
+		projectKey = config.ProjectKey(t.Root)
+	}
+	resolved, err := team.Resolve(team.ResolveOptions{
+		Paths:        m.paths,
+		ProjectKey:   projectKey,
+		TaskID:       t.ID,
+		TaskTeamFile: t.TeamFile,
+	})
+	if err == nil && resolved.Exists {
+		return string(resolved.Scope)
+	}
+	return "blank"
 }
 
 func (m *PickerModel) renderPromptOrStatus(width int) string {

@@ -1,10 +1,13 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/state"
 )
 
@@ -187,5 +190,73 @@ func TestRenderBoundsWideAndNarrowWithCJK(t *testing.T) {
 				t.Fatalf("dims %dx%d line %d exceeds width (%d > %d): %q", w, h, i+1, dw, w, stripANSI(line))
 			}
 		}
+	}
+}
+
+func TestPickerPreviewTeamScope(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.NewPaths(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "state"))
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	projDir := filepath.Join(tmp, "demo")
+	if err := os.MkdirAll(filepath.Join(projDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projRoot, err := config.ResolveProjectRoot(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projKey := config.ProjectKey(projRoot)
+	projectTeamFile := paths.ProjectTeamFilePath(projKey)
+	sessionTeamFile1 := paths.TaskTeamFilePath(projKey, "t-proj")
+	sessionTeamFile2 := paths.TaskTeamFilePath(projKey, "t-sess")
+	now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+
+	tasks := []*state.Task{
+		{
+			ID: "t-proj", Name: "uses-project", Project: projKey, Root: projRoot,
+			TeamFile: sessionTeamFile1, Status: state.TaskStatusClosed,
+			UpdatedAt: now, ClosedAt: now,
+			Layout: state.TaskLayout{ShowBoard: true, BoardRatio: 16},
+		},
+		{
+			ID: "t-sess", Name: "uses-session", Project: projKey, Root: projRoot,
+			TeamFile: sessionTeamFile2, Status: state.TaskStatusClosed,
+			UpdatedAt: now.Add(-time.Minute), ClosedAt: now.Add(-time.Minute),
+			Layout: state.TaskLayout{ShowBoard: true, BoardRatio: 16},
+		},
+	}
+
+	m := NewPickerModel(PickerOptions{
+		Tasks:        tasks,
+		Paths:        paths,
+		ProjectRoot:  projRoot,
+		InitialScope: ScopeClosed,
+	})
+
+	// 1. Neither project nor session exists -> preview shows "team blank".
+	plainBlank := stripANSI(m.Render(110, 26))
+	if !strings.Contains(plainBlank, "team blank") {
+		t.Fatalf("expected preview to show 'team blank' when no team.md exists, got:\n%s", plainBlank)
+	}
+
+	// 2. Project-level team.md exists (while Task.TeamFile points to non-existent session file) -> preview shows "team project".
+	if err := os.WriteFile(projectTeamFile, []byte("---\nlead: lead\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plainProj := stripANSI(m.Render(110, 26))
+	if !strings.Contains(plainProj, "team project") {
+		t.Fatalf("expected preview to show 'team project' when project team.md exists, got:\n%s", plainProj)
+	}
+
+	// 3. Session-level team.md exists for second task -> selecting it shows "team session".
+	if err := os.WriteFile(sessionTeamFile2, []byte("---\nlead: lead\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleEvent(Event{Kind: EventKey, Key: KeyDown})
+	plainSess := stripANSI(m.Render(110, 26))
+	if !strings.Contains(plainSess, "team session") {
+		t.Fatalf("expected preview to show 'team session' when session team.md exists, got:\n%s", plainSess)
 	}
 }

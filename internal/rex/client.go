@@ -1,6 +1,7 @@
 package rex
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -82,9 +83,25 @@ type Client interface {
 	CaptureBlock(blockID string) (string, error)
 }
 
-// CLIClient invokes the local `rex` CLI (`rex run` / `rex send --submit`).
+// CLIClient invokes the local `rex` CLI (`rex run` / `rex api call block.event` / `rex send`).
 type CLIClient struct {
 	Bin string
+}
+
+var sendSubmitDelay = 350 * time.Millisecond
+
+type blockPastePayload struct {
+	Text string `json:"text"`
+}
+
+type blockPasteEvent struct {
+	Type    string            `json:"type"`
+	Payload blockPastePayload `json:"payload"`
+}
+
+type blockEventRequest struct {
+	BlockID string          `json:"block_id"`
+	Event   blockPasteEvent `json:"event"`
 }
 
 // NewCLIClient returns a CLIClient backed by the `rex` binary on PATH.
@@ -364,22 +381,40 @@ func (client *CLIClient) SetBlockLabel(id, label string) error {
 	_, err := client.run("", "block", "rename", id, label)
 	return err
 }
+func (client *CLIClient) pasteText(id, body string) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(blockEventRequest{
+		BlockID: id,
+		Event: blockPasteEvent{
+			Type:    "paste",
+			Payload: blockPastePayload{Text: body},
+		},
+	}); err != nil {
+		return err
+	}
+	_, err := client.run(strings.TrimSuffix(buf.String(), "\n"), "api", "call", "-s", id, "block.event", "-")
+	return err
+}
+
 func (client *CLIClient) SendText(id, body string, submit bool) error {
 	if id == "" {
 		return fmt.Errorf("explicit block required")
 	}
-	args := []string{"send", "-b", id}
-	if submit {
-		args = append(args, "--submit")
-	}
-	_, err := client.run(body, args...)
-	if submit && err != nil && strings.Contains(err.Error(), "unknown flag: --submit") {
-		if _, err = client.run(body, "send", "-b", id); err == nil {
-			time.Sleep(350 * time.Millisecond)
-			_, err = client.run("", "send-key", "-b", id, "enter")
+	if err := client.pasteText(id, body); err != nil {
+		if _, fallbackErr := client.run(body, "send", "-b", id); fallbackErr != nil {
+			return fallbackErr
 		}
 	}
-	return err
+	if submit {
+		if sendSubmitDelay > 0 {
+			time.Sleep(sendSubmitDelay)
+		}
+		_, err := client.run("", "send-key", "-b", id, "enter")
+		return err
+	}
+	return nil
 }
 func (client *CLIClient) CaptureBlock(id string) (string, error) {
 	raw, err := client.run("", "capture", "-b", id)
@@ -397,10 +432,10 @@ type ResizeCall struct {
 
 // MockClient is an in-memory Rex client for unit tests.
 type MockClient struct {
-	Sessions map[string]Session
-	Windows  map[string]Window
-	Blocks   map[string]Block
-	Sent     map[string][]string
+	Sessions      map[string]Session
+	Windows       map[string]Window
+	Blocks        map[string]Block
+	Sent          map[string][]string
 	Resizes       []ResizeCall
 	Focused       string
 	FocusedWindow string
