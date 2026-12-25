@@ -103,6 +103,8 @@ func main() {
 		cmdResume(sched, paths, args)
 	case "tasks":
 		cmdTaskList(sched, args)
+	case "manage":
+		cmdManage(client, sched, paths, args)
 	case "open":
 		cmdOpen(sched, args)
 	case "task":
@@ -221,6 +223,7 @@ func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry
 	fs := flag.NewFlagSet("board", flag.ExitOnError)
 	sessionID := fs.String("session", "", "Rex session ID")
 	windowID := fs.String("window", "", "Rex window/tab ID")
+	blockID := fs.String("block", "", "Rex block ID providing session/window/cwd defaults")
 	root := fs.String("root", "", "project root directory")
 	teamFile := fs.String("team-file", "", "optional explicit team.md path")
 	once := fs.Bool("once", false, "render once and exit")
@@ -231,17 +234,13 @@ func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry
 	interval := fs.Duration("interval", 3*time.Second, "refresh polling interval")
 	parseFlags(fs, args)
 
-	dir := *root
-	if dir == "" {
-		dir = os.Getenv("REX_ADE_ROOT")
-	}
-	resolvedRoot, err := config.ResolveProjectRoot(dir)
-	if err != nil {
-		fatal(err)
+	block := *blockID
+	if block == "" {
+		block = os.Getenv("REX_BLOCK")
 	}
 	sid, wid := *sessionID, *windowID
-	if (sid == "" || wid == "") && os.Getenv("REX_BLOCK") != "" {
-		if cur, err := client.GetBlock(os.Getenv("REX_BLOCK")); err == nil {
+	if (sid == "" || wid == "") && block != "" {
+		if cur, err := client.GetBlock(block); err == nil {
 			if sid == "" {
 				sid = cur.SessionID
 			}
@@ -249,6 +248,19 @@ func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry
 				wid = cur.WindowID
 			}
 		}
+	}
+	dir := *root
+	if dir == "" {
+		dir = os.Getenv("REX_ADE_ROOT")
+	}
+	if dir == "" && block != "" {
+		if cwd, err := client.BlockCwd(block); err == nil {
+			dir = cwd
+		}
+	}
+	resolvedRoot, err := config.ResolveProjectRoot(dir)
+	if err != nil {
+		fatal(err)
 	}
 	tf := *teamFile
 
@@ -323,9 +335,27 @@ func cmdDoctor(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 }
 
 func cmdOpen(sched *layout.Scheduler, args []string) {
+	fs := flag.NewFlagSet("open", flag.ExitOnError)
+	blockFlag := fs.String("block", "", "Rex block ID used to resolve the working directory")
+	parseFlags(fs, args)
+
 	dir := ""
-	if len(args) > 0 {
-		dir = args[0]
+	if fs.NArg() > 0 {
+		dir = fs.Arg(0)
+	}
+	if dir == "" {
+		block := *blockFlag
+		if block == "" {
+			block = os.Getenv("REX_BLOCK")
+		}
+		if block != "" {
+			if cwd, err := sched.Client.BlockCwd(block); err == nil {
+				dir = cwd
+			}
+		}
+	}
+	if dir == "" {
+		dir = os.Getenv("REX_ADE_ROOT")
 	}
 	root, err := config.ResolveProjectRoot(dir)
 	if err != nil {
@@ -1037,8 +1067,9 @@ Usage:
   rex-ade setup [--rex-config-dir DIR] [--no-rex-config]  Install Rex plugin, hook, and SKILL.md
   rex-ade doctor [--write-harnesses] [--json]   Detect locally installed agent CLIs (codex, claude, agy, dsh, opencode, pi)
   rex-ade start [--name SLUG] [--team FILE] [--no-board] [--board-ratio N] [--keep-shell] [@role ...]  Start a task tab (reusing project team.md if present, or blank group chat; --team FILE overrides)
-  rex-ade resume [task] [--here|--new-tab] [--last] [--all] [--fresh] [--all-panes]  Restore a closed task layout and agent chat sessions
-  rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json]  List managed tasks and session bindings
+  rex-ade resume [task] [--here|--new-tab] [--last] [--all] [--fresh] [--all-panes] [--table]  Restore a closed task layout and agent chat sessions
+  rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json] [--table]  Open the floating manager or list managed tasks
+  rex-ade manage [--tab tasks|projects] [--scope all|active|closed|here] [--inside]  Open the floating project/task manager in this Rex window
   rex-ade board [--team-file FILE] [--once] [--json] [--no-color]  Show live repos, tab members, and effective team.md workflow (session > project)
   rex-ade delegate @role "assignment"           Run one worker and return its report
   rex-ade open [dir]                            Open or focus project session (single-repo or multi-repo workspace)

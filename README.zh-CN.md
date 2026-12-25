@@ -60,16 +60,41 @@ rex-ade start --no-board                         # 跳过打开最左侧流程�
 不小心手动关闭了标签页？可以直接管理任务并原样恢复布局和 Agent 会话：
 
 ```sh
-rex-ade resume                      # 打开交互式任务选择器（支持方向键、鼠标点击/滚轮、搜索过滤、预览与重命名/归档/删除）
+rex-ade manage                      # 在当前窗口中间打开悬浮的项目/任务管理器（点击或按键：恢复、重命名、归档、删除、打开项目）
+rex-ade resume                      # 打开已关闭任务的悬浮选择器（在 Rex 外回退为当前终端内的交互界面）
 rex-ade resume auth-fix             # 按名称或 ID 恢复原布局并重连各 Agent 会话
-rex-ade tasks                       # 查看全部项目未归档任务（--here 仅当前目录，--all 含已归档）
+rex-ade tasks                       # 在交互式 Rex 终端中打开悬浮管理器；--json 或 --table 仍输出表格
 rex-ade task show auth-fix          # 查看布局快照及每个成员关联的 Agent Session ID
 rex-ade task rename auth-fix v2     # 重命名任务
 rex-ade task archive auth-fix       # 归档已完成的任务
 rex-ade task delete auth-fix        # 删除任务记录
 ```
 
-`rex-ade resume` 会智能选择打开方式：在空标签页内运行时原地恢复（类似 `rex-ade start`），在已有团队的标签页或 Rex 外运行时自动在对应项目 Session 中新建标签页恢复（可用 `--here` / `--new-tab` 显式指定）。默认只恢复关闭标签页前仍存活的窗格（传入 `--all-panes` 可同时拉起更早单独关闭的成员），并自动关联恢复 Claude Code（`--session-id`/`--resume`）、Codex（`codex resume`）、Pi（`--session`）、OpenCode（`-s`）和 Antigravity（`--resume`）的会话聊天；若某个窗格尚未产生对话记录，会自动降级为新会话启动而不阻塞恢复。
+### 快捷键与悬浮管理面板
+
+Rex 插件会注册以下默认快捷键（可单独覆盖，或传 `keybindings = false` 只保留命令面板）：
+
+| 快捷键 | 动作 |
+| --- | --- |
+| `ctrl+a>a` | ADE: Manage Projects & Tasks — 窗口中居中的悬浮管理面板 |
+| `ctrl+a>l` | ADE: Tasks — 悬浮管理面板（任务页） |
+| `ctrl+a>r` | ADE: Resume Task — 悬浮管理面板（已关闭任务） |
+| `ctrl+a>p` | ADE: Open Project — 打开或聚焦当前项目对应的 Session |
+| `ctrl+a>e` | ADE: Edit Team — 在新标签页编辑 `team.md` |
+| `ctrl+a>s` | ADE: Status — 在新标签页查看成员与程序状态 |
+| `ctrl+a>w` | ADE: Team Workflow — 在新标签页查看实时协作流程 |
+
+```lua
+-- ~/.config/rex/init.lua
+require("plugins.rex-ade").setup({
+  keybindings = { manage = "ctrl+b>a" }, -- 单独覆盖某个快捷键
+})
+-- 或：require("plugins.rex-ade").setup({ keybindings = false })
+```
+
+`rex-ade manage` 通过 Rex 的 `session.new_layer` 在当前窗口正中打开一个悬浮窗格，运行交互式管理器：可在 **Tasks** 与 **Projects** 之间切换、搜索与预览，点击行或底部按钮（Tasks 页 `r`/`a`/`d` 重命名/归档/删除，Projects 页 `o`/Enter 打开、`f` 移除项目记录）。在 Rex 外运行时会回退为当前终端内的同一 TUI；在交互式 Rex 终端里直接运行 `rex-ade tasks` 或 `rex-ade resume` 也会复用该悬浮面板（`rex-ade tasks --json`/`--table` 保持表格输出，`rex-ade resume --table` 使用行内选择器）。
+
+从悬浮管理器恢复的任务一律在项目 Session 的新标签页中打开。显式运行 `rex-ade resume [task]`（或 `--table` 行内选择器）时会智能选择打开方式：在空标签页内运行时原地恢复（类似 `rex-ade start`），在已有团队的标签页或 Rex 外运行时自动在对应项目 Session 中新建标签页恢复（可用 `--here` / `--new-tab` 显式指定）。默认只恢复关闭标签页前仍存活的窗格（传入 `--all-panes` 可同时拉起更早单独关闭的成员），并自动关联恢复 Claude Code（`--session-id`/`--resume`）、Codex（`codex resume`）、Pi（`--session`）、OpenCode（`-s`）和 Antigravity（`--resume`）的会话聊天；若某个窗格尚未产生对话记录，会自动降级为新会话启动而不阻塞恢复。
 
 直接描述需求即可——你可以要求 `@lead` 按你的说明组建团队，也可以直接丢给它复杂任务让它自己根据 Skill 组建：
 

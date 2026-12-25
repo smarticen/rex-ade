@@ -13,12 +13,12 @@ import (
 // Harness defines a whitelisted CLI agent engine that rex-ade is allowed to launch.
 // harnesses.toml is maintained by the human user only; team.md may only reference names registered here.
 type Harness struct {
-	Name            string
-	DisplayName     string
-	Bin             string
-	Aliases         []string
-	ModelFlag       string
-	ReasoningFlag   string
+	Name              string
+	DisplayName       string
+	Bin               string
+	Aliases           []string
+	ModelFlag         string
+	ReasoningFlag     string
 	ContextFlag       string            // e.g. `-c developer_instructions={context_toml}` or `--append-system-prompt {context_text}`
 	ContextFileFlag   string            // e.g. `--append-system-prompt-file {context_file}`
 	SessionIDFlag     string            // e.g. `--session-id {session_id}` or `--session {session_id}`
@@ -26,12 +26,12 @@ type Harness struct {
 	ResumeCmdTemplate string            // e.g. `{bin} resume {model_flag} {reasoning_flag} {permission_flag} {extra_args} {session_id}`
 	Steer             *bool             // whether mid-turn input injection while working is supported
 	PermissionFlags   map[string]string // keys: "readonly", "auto", "full"
-	ExtraArgs       []string
-	CmdTemplate     string
-	DefaultModel    string
-	DefaultReason   string
-	DefaultPerm     string // "readonly" | "auto" | "full"
-	InstallHint     string
+	ExtraArgs         []string
+	CmdTemplate       string
+	DefaultModel      string
+	DefaultReason     string
+	DefaultPerm       string // "readonly" | "auto" | "full"
+	InstallHint       string
 }
 
 // HarnessStatus combines a harness definition with local installation detection.
@@ -56,11 +56,11 @@ func (h Harness) SupportsSteer() bool {
 func BuiltinHarnesses() map[string]Harness {
 	return map[string]Harness{
 		"codex": {
-			Name:          "codex",
-			DisplayName:   "OpenAI Codex CLI",
-			Bin:           "codex",
-			ModelFlag:     "-m {model}",
-			ReasoningFlag: "-c model_reasoning_effort={reasoning}",
+			Name:              "codex",
+			DisplayName:       "OpenAI Codex CLI",
+			Bin:               "codex",
+			ModelFlag:         "-m {model}",
+			ReasoningFlag:     "-c model_reasoning_effort={reasoning}",
 			ContextFlag:       "-c developer_instructions={context_toml}",
 			ResumeCmdTemplate: "{bin} resume {model_flag} {reasoning_flag} {permission_flag} {extra_args} {session_id}",
 			Steer:             boolPtr(true),

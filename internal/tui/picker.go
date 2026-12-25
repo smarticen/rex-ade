@@ -23,6 +23,9 @@ const (
 	ScopeClosed Scope = iota
 	ScopeHere
 	ScopeAll
+	// ScopeActive shows only currently active tasks. It is appended after the
+	// original three scopes and is used by the unified manager TUI.
+	ScopeActive
 )
 
 // PickerAction is the outcome returned by RunTaskPicker.
@@ -279,6 +282,8 @@ func (m *PickerModel) matchesScope(t *state.Task, s Scope) bool {
 		return t.Status == state.TaskStatusClosed
 	case ScopeHere:
 		return m.projectRoot != "" && t.Root == m.projectRoot && t.Status != state.TaskStatusArchived
+	case ScopeActive:
+		return t.Status == state.TaskStatusActive
 	default:
 		return true
 	}
@@ -979,6 +984,8 @@ func (m *PickerModel) renderListPanel(vis []*state.Task, width, height, startX, 
 				empty := "No matching tasks"
 				if m.scope == ScopeClosed && m.countByScope(ScopeAll) > 0 {
 					empty = "No closed tasks — press Tab for All"
+				} else if m.scope == ScopeActive && m.countByScope(ScopeAll) > 0 {
+					empty = "No active tasks"
 				}
 				pad := (innerW - displayWidth(empty)) / 2
 				if pad < 0 {

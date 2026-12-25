@@ -12,22 +12,41 @@ local actions = require("plugins.rex-ade.lua.actions")
 
 local defaults = {
   bin = "rex-ade",
-  -- Optional keybindings; set to false to keep Command Palette only.
+  -- Default keybindings; set to false to keep Command Palette only, or override
+  -- individual entries (set an entry to false to remove that shortcut).
   keybindings = {
-    open_project = nil, -- e.g. "ctrl+a>p"
-    new_task = nil,     -- e.g. "ctrl+a>t"
-    edit_team = nil,    -- e.g. "ctrl+a>e"
-    status = nil,       -- e.g. "ctrl+a>s"
-    board = nil,        -- e.g. "ctrl+a>w"
-    tasks = nil,        -- e.g. "ctrl+a>l"
-    resume = nil,       -- e.g. "ctrl+a>r"
+    manage = "ctrl+a>a",
+    open_project = "ctrl+a>p",
+    edit_team = "ctrl+a>e",
+    status = "ctrl+a>s",
+    board = "ctrl+a>w",
+    tasks = "ctrl+a>l",
+    resume = "ctrl+a>r",
   },
 }
+
+local function resolve_keybindings(override)
+  if override == false then
+    return {}
+  end
+  local merged = {}
+  for key, value in pairs(defaults.keybindings) do
+    merged[key] = value
+  end
+  if type(override) == "table" then
+    for key, value in pairs(override) do
+      merged[key] = value
+    end
+  end
+  return merged
+end
 
 function M.setup(opts)
   local cfg = {}
   for key, value in pairs(defaults) do cfg[key] = value end
-  for key, value in pairs(opts or {}) do cfg[key] = value end
+  opts = opts or {}
+  for key, value in pairs(opts) do cfg[key] = value end
+  cfg.keybindings = resolve_keybindings(opts.keybindings)
   actions.register(cfg)
   return M
 end
