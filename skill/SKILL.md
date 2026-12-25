@@ -96,7 +96,7 @@ rex-ade team member set @reviewer --harness codex --model gpt-5.3-codex --reason
   rex-ade spawn @backend_dev
   rex-ade spawn @reviewer --reasoning xhigh
   ```
-- Send one printable line (queues automatically if target is `working`; **never poll or sleep**):
+- Send one printable line (defaults to mid-turn **steer** while `working` on `codex`/`claude`/`pi`, automatically queues when target is `blocked` on an approval prompt; pass `--queue` to wait for idle/done or `--steer` to force; **never poll or sleep**):
   ```bash
   rex-ade send @backend_dev "Implement distributed lock in cancel.go and run go test ./..." --expect-reply
   ```
@@ -107,4 +107,8 @@ rex-ade team member set @reviewer --harness codex --model gpt-5.3-codex --reason
 
 ## 4. Assignment lifecycle
 
-Use the returned alias. In a managed worker, run `rex-ade accept`, then `rex-ade progress "summary"` or `rex-ade blocked "reason"`. Send your result before running `rex-ade complete "result and checks"` or `rex-ade fail "reason"`. Inspect results with `rex-ade history`.  Never resubmit uncertain input without checking the pane.
+Use the returned alias. In a managed worker, run `rex-ade accept`, then `rex-ade progress "summary"` or `rex-ade blocked "reason"`. Send your result before running `rex-ade complete "result and checks"` or `rex-ade fail "reason"`. Inspect results with `rex-ade history`. Never resubmit uncertain input without checking the pane.
+
+## 5. Task Management & Resume
+
+Each task tab is persisted in `registry.json` with its layout and linked native agent session IDs. Users can list tasks with `rex-ade tasks`, inspect bound session IDs with `rex-ade task show <task>`, rename/archive/delete with `rex-ade task rename|archive|delete`, and reopen a closed tab with `rex-ade resume [task]` (automatically restoring the layout and resuming each agent's chat session where supported).

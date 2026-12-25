@@ -16,7 +16,9 @@ lua-check:
 
 install: build
 	mkdir -p $(PREFIX)
-	cp bin/$(BINARY) $(PREFIX)/$(BINARY)
+	cp bin/$(BINARY) $(PREFIX)/$(BINARY).tmp
+	chmod 755 $(PREFIX)/$(BINARY).tmp
+	mv -f $(PREFIX)/$(BINARY).tmp $(PREFIX)/$(BINARY)
 	@echo "Installed $(BINARY) to $(PREFIX)/$(BINARY)"
 
 install-plugin: install

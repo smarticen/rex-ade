@@ -51,22 +51,27 @@ rex-ade team validate
 
 | 命令 | 用途 |
 | --- | --- |
+| `rex-ade start --name auth-fix` | 为当前标签页任务指定可读名称 |
+| `rex-ade resume [task]` | 恢复已关闭任务的原布局与 Agent 会话（支持 `--here`、`--new-tab`、`--last`、`--all`、`--fresh`、`--all-panes`、`--no-board`、`--keep-shell`） |
+| `rex-ade tasks [--all] [--status active|closed|archived] [--json]` | 查看任务列表及关联会话数 |
+| `rex-ade task show <task>` | 查看任务布局快照与绑定的 Agent Session ID |
+| `rex-ade task rename/archive/delete <task>` | 重命名、归档或删除任务记录 |
 | `rex-ade board [--once] [--json]` | 打开或导出当前标签页的仓库、成员与协作流程面板 |
 | `rex-ade setup` | 重新部署内嵌的 Skill、状态钩子与 Rex Lua 插件 |
 | `rex-ade status --json` | 查看注册成员与实时程序状态 |
 | `rex-ade spawn @coder` | 邀请或复用当前页成员 |
-| `rex-ade send @coder "请核对接口"` | 发送单行私聊 |
-| `rex-ade say "接口已冻结"` | 向其他在线成员广播 |
+| `rex-ade send @coder "请核对接口" [--steer\|--queue]` | 发送单行私聊（默认在支持引擎的 `working` 状态直接 steer 纠偏，`blocked` 自动排队） |
+| `rex-ade say "接口已冻结" [--steer\|--queue]` | 向其他在线成员广播 |
 | `rex-ade chat` | 查看当前页群消息和自己的私聊 |
 | `rex-ade inbox` / `rex-ade history` | 查看本地待处理消息和交付记录 |
 
-`layout.max_panes` 限制成员数，不计协调者和最左侧流程窗格。长驻模式交付后保留窗格，结束协作时在 Rex 中手动关闭。关闭进程后不保证恢复对话。旧版 `delegate` 用于一次性任务。
+`layout.max_panes` 限制成员数，不计协调者和最左侧流程窗格。长驻模式交付后保留窗格，结束协作时在 Rex 中手动关闭。手动关闭标签页后可通过 `rex-ade tasks` 查看任务，并运行 `rex-ade resume [task]` 恢复关闭前的布局与历史聊天（支持 Claude Code `--session-id`/`--resume`、Codex 通过 `CODEX_THREAD_ID` 零开销自动绑定，并在未绑定时按需通过 `state_*.sqlite` 索引反查后执行 `codex resume`、Pi `--session`、OpenCode `-s`、Antigravity `--resume`；未产生对话记录时自动降级为新会话启动）。旧版 `delegate` 用于一次性任务。
 
 ## 工作目录与恢复
 
 默认共享工作目录。并行修改时先约定文件归属。单仓库可以设置 `layout.default_worktree: true`，成员可以设置 `worktree: isolated`。Worktree 位于仓库下的 `.worktrees`，分支以 `ade/` 开头。独立分支需自行审查和合并。关闭窗格不会删除分支。
 
-收件人忙时，发送端通过 Rex 事件等待投递，最长 90 秒。成员无需主动监听。状态不明或超时，消息保留在队列。确认目标空闲后可运行 `rex-ade flush --block BLOCK_ID`。若状态为 `uncertain`，先查看收件窗格，再用 `rex-ade resolve ID submitted` 或 `rex-ade resolve ID cancelled` 核对，避免重复发送。
+支持运行中 **Steer** 的引擎（默认 `codex`、`claude`、`pi`，可在 `harnesses.toml` 中通过 `steer = true|false` 配置）在目标处于 `working` 时会直接注入当前轮次以实现及时纠偏；目标处于 `blocked`（等待审批/输入）或不支持 steer 时会自动排队，并通过 Rex 事件等待投递（最长 90 秒）。也可使用 `--queue` 强制等待空闲后再发，或 `--steer` 强制运行中注入。状态不明或超时，消息保留在队列。确认目标空闲后可运行 `rex-ade flush --block BLOCK_ID`。若状态为 `uncertain`，先查看收件窗格，再用 `rex-ade resolve ID submitted` 或 `rex-ade resolve ID cancelled` 核对，避免重复发送。
 
 ## 卸载
 

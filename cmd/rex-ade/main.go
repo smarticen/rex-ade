@@ -18,6 +18,7 @@ import (
 	"github.com/smarticen/rex-ade/internal/layout"
 	"github.com/smarticen/rex-ade/internal/mailbox"
 	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
 	"github.com/smarticen/rex-ade/internal/team"
 )
 
@@ -33,13 +34,14 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	captureEnvSession(paths)
 	reg, err := config.LoadHarnessRegistry(paths.HarnessesCfg, nil)
 	if err != nil {
 		fatal(err)
 	}
 	client := rex.NewCLIClient()
 	sched := &layout.Scheduler{Client: client, Paths: paths, Registry: reg}
-	mb := &mailbox.Manager{Client: client, Paths: paths}
+	mb := &mailbox.Manager{Client: client, Paths: paths, Registry: reg}
 
 	cmd := os.Args[1]
 	args := os.Args[2:]
@@ -71,6 +73,7 @@ func main() {
 		noBoard := fs.Bool("no-board", false, "skip opening the leftmost collaboration workflow pane")
 		boardRatio := fs.Int("board-ratio", 0, "width percentage of leftmost workflow pane (10..45, default 16)")
 		keepShell := fs.Bool("keep-shell", false, "keep the original launcher shell pane on the right")
+		taskName := fs.String("name", "", "optional friendly name for this task (for resume & task list)")
 		parseFlags(fs, args)
 		if err := ensureRuntimeAssets(paths); err != nil {
 			fatal(err)
@@ -86,6 +89,7 @@ func main() {
 			NoBoard:    *noBoard,
 			BoardRatio: *boardRatio,
 			KeepShell:  *keepShell,
+			TaskName:   *taskName,
 		})
 		for _, block := range started {
 			fmt.Printf("%s  %s\n", block.Label, block.ID)
@@ -93,6 +97,10 @@ func main() {
 		if err != nil {
 			fatal(err)
 		}
+	case "resume":
+		cmdResume(sched, paths, args)
+	case "tasks":
+		cmdTaskList(sched, args)
 	case "open":
 		cmdOpen(sched, args)
 	case "task":
@@ -100,7 +108,15 @@ func main() {
 	case "spawn":
 		cmdSpawn(sched, paths, args)
 	case "say":
-		if err := mb.Say(os.Getenv("REX_BLOCK"), strings.Join(args, " ")); err != nil {
+		fs := flag.NewFlagSet("say", flag.ExitOnError)
+		steer := fs.Bool("steer", false, "force mid-turn steer injection while teammates are working")
+		queue := fs.Bool("queue", false, "force queueing until teammates become idle/done")
+		parseFlags(fs, args)
+		mode, err := resolveDeliveryMode(*steer, *queue)
+		if err != nil {
+			fatal(err)
+		}
+		if err := mb.SayWithMode(os.Getenv("REX_BLOCK"), strings.Join(fs.Args(), " "), mode); err != nil {
 			fatal(err)
 		}
 	case "chat":
@@ -336,9 +352,21 @@ func cmdOpen(sched *layout.Scheduler, args []string) {
 
 func cmdTask(sched *layout.Scheduler, paths config.Paths, args []string) {
 	if len(args) == 0 {
-		fatal(fmt.Errorf("usage: rex-ade task <new|close> ..."))
+		fatal(fmt.Errorf("usage: rex-ade task <new|list|show|resume|rename|archive|delete|close> ..."))
 	}
 	switch args[0] {
+	case "list", "ls":
+		cmdTaskList(sched, args[1:])
+	case "show", "info":
+		cmdTaskShow(sched, args[1:])
+	case "resume":
+		cmdResume(sched, paths, args[1:])
+	case "rename":
+		cmdTaskRename(sched, args[1:])
+	case "archive":
+		cmdTaskArchive(sched, args[1:])
+	case "delete", "rm":
+		cmdTaskDelete(sched, args[1:])
 	case "new":
 		fs := flag.NewFlagSet("task new", flag.ExitOnError)
 		useWT := fs.Bool("worktree", false, "create an isolated git worktree for this task")
@@ -374,7 +402,7 @@ func cmdTask(sched *layout.Scheduler, paths config.Paths, args []string) {
 		}
 	case "close":
 		if len(args) < 2 {
-			fatal(fmt.Errorf("usage: rex-ade task close <window-id>"))
+			fatal(fmt.Errorf("usage: rex-ade task close <task-or-window-id>"))
 		}
 		if err := closeTask(sched, args[1]); err != nil {
 			fatal(err)
@@ -456,16 +484,35 @@ func cmdSpawn(sched *layout.Scheduler, paths config.Paths, args []string) {
 	fmt.Println()
 }
 
+func resolveDeliveryMode(steer, queue bool) (string, error) {
+	if steer && queue {
+		return "", fmt.Errorf("cannot use --steer and --queue together")
+	}
+	if steer {
+		return "steer", nil
+	}
+	if queue {
+		return "queue", nil
+	}
+	return "", nil
+}
+
 func cmdSend(mb *mailbox.Manager, args []string) {
 	fs := flag.NewFlagSet("send", flag.ExitOnError)
 	messageID := fs.String("id", "", "idempotency key")
 	expectReply := fs.Bool("expect-reply", false, "include reply command hint for receiver")
+	steer := fs.Bool("steer", false, "force mid-turn steer injection while target is working")
+	queue := fs.Bool("queue", false, "force queueing until target becomes idle/done")
 	sessionID := fs.String("session", "", "Rex session ID")
 	windowID := fs.String("window", "", "Rex window ID")
 	parseFlags(fs, args)
 
+	mode, err := resolveDeliveryMode(*steer, *queue)
+	if err != nil {
+		fatal(err)
+	}
 	if fs.NArg() < 2 {
-		fatal(fmt.Errorf("usage: rex-ade send @<alias> \"<message>\" [--expect-reply]"))
+		fatal(fmt.Errorf("usage: rex-ade send @<alias> \"<message>\" [--expect-reply] [--steer|--queue]"))
 	}
 	alias := fs.Arg(0)
 	body := strings.Join(fs.Args()[1:], " ")
@@ -498,30 +545,48 @@ func cmdSend(mb *mailbox.Manager, args []string) {
 		ToBlock:     target.ID,
 		ToAlias:     target.Label,
 		Body:        body,
+		Mode:        mode,
 		ExpectReply: *expectReply,
 	})
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("msg=%s status=%s\n", res.Message.ID, res.Reason)
+	extra := ""
+	if res.Steered {
+		extra = " (steered)"
+	}
+	fmt.Printf("msg=%s status=%s%s\n", res.Message.ID, res.Reason, extra)
 }
 
 func cmdReply(mb *mailbox.Manager, args []string) {
-	if len(args) < 2 {
-		fatal(fmt.Errorf("usage: rex-ade reply <msg_id> \"<message>\""))
+	fs := flag.NewFlagSet("reply", flag.ExitOnError)
+	steer := fs.Bool("steer", false, "force mid-turn steer injection while target is working")
+	queue := fs.Bool("queue", false, "force queueing until target becomes idle/done")
+	parseFlags(fs, args)
+
+	mode, err := resolveDeliveryMode(*steer, *queue)
+	if err != nil {
+		fatal(err)
 	}
-	msgID := args[0]
-	body := strings.Join(args[1:], " ")
+	if fs.NArg() < 2 {
+		fatal(fmt.Errorf("usage: rex-ade reply <msg_id> \"<message>\" [--steer|--queue]"))
+	}
+	msgID := fs.Arg(0)
+	body := strings.Join(fs.Args()[1:], " ")
 	fromBlock := os.Getenv("REX_BLOCK")
 	fromAlias := os.Getenv("REX_ADE_ROLE")
 	if fromAlias != "" && !strings.HasPrefix(fromAlias, "@") {
 		fromAlias = "@" + fromAlias
 	}
-	res, err := mb.Reply(msgID, fromBlock, fromAlias, body)
+	res, err := mb.ReplyWithMode(msgID, fromBlock, fromAlias, body, mode)
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("reply=%s -> %s (%s)\n", res.Message.ID, res.Message.ToAlias, res.Reason)
+	extra := ""
+	if res.Steered {
+		extra = " (steered)"
+	}
+	fmt.Printf("reply=%s -> %s (%s)%s\n", res.Message.ID, res.Message.ToAlias, res.Reason, extra)
 }
 
 func cmdFlush(mb *mailbox.Manager, args []string) {
@@ -767,6 +832,21 @@ func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 	}
 }
 
+func captureEnvSession(paths config.Paths) {
+	blockID := os.Getenv("REX_BLOCK")
+	if blockID == "" {
+		return
+	}
+	sid := os.Getenv("CODEX_THREAD_ID")
+	if sid == "" {
+		sid = os.Getenv("CODEX_SESSION_ID")
+	}
+	if sid == "" {
+		return
+	}
+	_, _ = state.BindAgentSession(paths.StateDir, blockID, sid)
+}
+
 func fatal(err error) {
 	fmt.Fprintf(os.Stderr, "rex-ade error: %v\n", err)
 	os.Exit(1)
@@ -778,16 +858,18 @@ func printUsage() {
 Usage:
   rex-ade setup [--rex-config-dir DIR] [--no-rex-config]  Install Rex plugin, hook, and SKILL.md
   rex-ade doctor [--write-harnesses] [--json]   Detect locally installed agent CLIs (codex, claude, agy, dsh, opencode, pi)
-  rex-ade start [--no-board] [--board-ratio N] [--keep-shell] [@role ...]  Start the workflow sidebar and lead in this Rex tab
+  rex-ade start [--name SLUG] [--no-board] [--board-ratio N] [--keep-shell] [@role ...]  Start the workflow sidebar and lead in this Rex tab
+  rex-ade resume [task] [--here|--new-tab] [--last] [--all] [--fresh] [--all-panes]  Restore a closed task layout and agent chat sessions
+  rex-ade tasks [--all] [--status active|closed|archived] [--json]  List managed tasks and session bindings
   rex-ade board [--once] [--json] [--no-color]  Show live repos, tab members, and team.md workflow
   rex-ade delegate @role "assignment"           Run one worker and return its report
   rex-ade open [dir]                            Open or focus project session (single-repo or multi-repo workspace)
   rex-ade task new <slug> [--worktree]          Open a task tab and launch the lead agent (works even without team.md)
-  rex-ade task close <window_id>                Close a task tab
+  rex-ade task list|show|resume|rename|archive|delete|close ...  Manage task lifecycle and layout snapshots
   rex-ade spawn @<member> [flags]               Spawn a member into the sidebar slot pool (reusing completed ephemeral slots)
-  rex-ade say "message" | chat | listen         Talk to teammates in this tab
-  rex-ade send @<alias> "<msg>" [--expect-reply] Queue one line, optionally with --id <key>
-  rex-ade reply <msg_id> "<msg>"                Route reply back to the original sender
+  rex-ade say "message" [--steer|--queue] | chat | listen  Talk to teammates in this tab
+  rex-ade send @<alias> "<msg>" [--expect-reply] [--steer|--queue]  Send (default steer on codex/claude/pi) or queue one line
+  rex-ade reply <msg_id> "<msg>" [--steer|--queue]  Route reply back to the original sender
   rex-ade watch [10m]                           Run a bounded Rex event listener
   rex-ade flush --block <block_id>              Flush queued inbox messages when OSC 7501 is idle/done
   rex-ade status [--json]                       Show registered agents and live states

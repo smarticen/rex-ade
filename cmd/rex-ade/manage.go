@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"os"
+	"strings"
+	"time"
+
 	"github.com/smarticen/rex-ade/internal/layout"
 	"github.com/smarticen/rex-ade/internal/mailbox"
 	"github.com/smarticen/rex-ade/internal/rex"
 	"github.com/smarticen/rex-ade/internal/state"
-	"os"
-	"strings"
 )
 
 func parseFlags(flags *flag.FlagSet, args []string) {
@@ -43,12 +45,18 @@ func parseFlags(flags *flag.FlagSet, args []string) {
 		fatal(err)
 	}
 }
-func closeTask(scheduler *layout.Scheduler, window string) error {
+func closeTask(scheduler *layout.Scheduler, query string) error {
 	registry, err := state.Open(scheduler.Paths.StateDir)
 	if err != nil {
 		return err
 	}
 	defer registry.Close()
+	window := query
+	var task *state.Task
+	if t, findErr := registry.FindTask(query); findErr == nil && t != nil && t.WindowID != "" {
+		task = t
+		window = t.WindowID
+	}
 	var session string
 	for _, agent := range registry.Agents {
 		if agent.Window == window && agent.Lead && !agent.Released {
@@ -77,10 +85,19 @@ func closeTask(scheduler *layout.Scheduler, window string) error {
 	if err := scheduler.Client.CloseWindow(window); err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	for _, agent := range registry.Agents {
 		if agent.Window == window && agent.Session == session {
 			agent.Released = true
 		}
+	}
+	if task == nil {
+		task = registry.FindTaskByWindow(session, window)
+	}
+	if task != nil {
+		task.Status = state.TaskStatusClosed
+		task.ClosedAt = now
+		task.UpdatedAt = now
 	}
 	return registry.Save()
 }

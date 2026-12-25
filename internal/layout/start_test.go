@@ -193,7 +193,7 @@ func TestPersistentRoom(testingContext *testing.T) {
 		testingContext.Fatal(err)
 	}
 	lead, coder, reviewer := peers[0], peers[1], peers[2]
-	if err := manager.Say(coder.ID, "progress"); err != nil {
+	if err := manager.SayWithMode(coder.ID, "progress", "queue"); err != nil {
 		testingContext.Fatal(err)
 	}
 	for _, peer := range []rex.Block{lead, reviewer} {
@@ -215,7 +215,7 @@ func TestPersistentRoom(testingContext *testing.T) {
 		if err != nil || !reused.Reused || reused.Block.ID != coder.ID {
 			testingContext.Fatal(reused, err)
 		}
-		if _, err := manager.Send(mailbox.Message{FromBlock: lead.ID, ToBlock: coder.ID, Body: body}); err != nil {
+		if _, err := manager.Send(mailbox.Message{FromBlock: lead.ID, ToBlock: coder.ID, Body: body, Mode: "queue"}); err != nil {
 			testingContext.Fatal(err)
 		}
 		received, err := manager.Listen(coder.ID, time.Second)

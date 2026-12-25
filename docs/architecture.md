@@ -26,7 +26,7 @@ sequenceDiagram
 
 ## 消息路径
 
-发送端先写本地快照，再检查目标身份和程序状态。可投递时通过 Rex 提交终端输入。忙时按收件人排队。发送成功只说明输入已提交，业务完成需要成员反馈。旧版 Rex 的文本与回车分两步发送。异常中断可能产生不确定状态。
+发送端先写本地快照，再检查目标身份、程序状态与引擎 `steer` 能力。`idle`/`done` 时直接投递；支持 steer 的引擎（默认 `codex`、`claude`、`pi`）在 `working` 时默认直接 **steer** 注入终端实现及时纠偏；`blocked`（审批/交互提示）或显式 `--queue` 时按收件人排队等待事件唤醒。发送成功只说明输入已提交，业务完成需要成员反馈。旧版 Rex 的文本与回车分两步发送。异常中断可能产生不确定状态。
 
 ## 代码导航
 
@@ -35,9 +35,10 @@ sequenceDiagram
 | [assets.go](../assets.go) | 内嵌 Lua 插件、状态钩子、Skill 与默认团队模板 |
 | [cmd/rex-ade](../cmd/rex-ade) | 参数、`setup`、`board`、状态和生命周期命令 |
 | [internal/board](../internal/board) | 仓库/成员/协作流程快照采集、窄宽度 CJK 渲染与实时监听 |
-| [internal/layout](../internal/layout) | 团队启动、左侧流程面板与成员窗格锚定、Worktree |
-| [internal/rex](../internal/rex) | Rex CLI 适配（含 `-b`/`--ratio` 与兼容回退）与模拟客户端 |
-| [internal/mailbox](../internal/mailbox) | 私聊、广播和投递 |
-| [internal/state](../internal/state) | 文件锁和原子快照 |
+| [internal/layout](../internal/layout) | 团队启动、左侧流程面板与成员窗格锚定、任务对账/布局恢复、Worktree |
+| [internal/session](../internal/session) | 各 Agent CLI 会话 ID 预分配、`CODEX_THREAD_ID` 自动绑定、SQLite 索引按需查询与恢复校验 |
+| [internal/rex](../internal/rex) | Rex CLI 适配（含 `-b`/`--ratio`、`FocusWindow` 与兼容回退）与模拟客户端 |
+| [internal/mailbox](../internal/mailbox) | 私聊、广播、跨恢复历史聊天保留与投递 |
+| [internal/state](../internal/state) | 文件锁、一等公民 `Task` 快照与原子写入 |
 | [internal/config](../internal/config) 与 [internal/team](../internal/team) | 路径、CLI 参数、`workflow` 规范解析与团队校验 |
 | [lua](../lua) 与 [skill](../skill) | Rex 动作、事件和协作指令 |

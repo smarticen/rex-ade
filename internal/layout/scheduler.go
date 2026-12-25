@@ -11,6 +11,7 @@ import (
 
 	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/session"
 	"github.com/smarticen/rex-ade/internal/team"
 )
 
@@ -142,14 +143,15 @@ func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string,
 	if sessionID == "" || registry.Sessions[rec.Root] != sessionID {
 		return TaskResult{}, fmt.Errorf("unmanaged project session")
 	}
-	taskSlug := config.SanitizeSlug(slug)
+	taskBase := config.SanitizeSlug(slug)
 	for _, agent := range registry.Agents {
-		if agent.Session == sessionID && agent.Task == taskSlug && !agent.Released && agent.Lead {
+		if agent.Session == sessionID && agent.Task == taskBase && !agent.Released && agent.Lead {
 			if _, err := s.Client.GetBlock(agent.Block); err == nil {
 				return TaskResult{}, fmt.Errorf("task already active")
 			}
 		}
 	}
+	taskSlug := taskBase
 	var lead team.Member
 	defaultWT := false
 	teamExists := false
@@ -176,13 +178,23 @@ func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string,
 	if err := s.Paths.EnsureDirs(); err != nil {
 		return TaskResult{}, err
 	}
-	ctxText := BuildLeadContext(rec, lead.Name, s.Paths.SkillFile, teamExists)
-	ctxFile := filepath.Join(s.Paths.ContextDir, fmt.Sprintf("%s-%s.md", rec.Key, taskSlug))
+	taskID := registry.NextTaskID(taskSlug)
+	leadSessionID, leadPaneToken := session.Prepare(lead.Harness, s.Paths.SessionsDir, taskID, "@"+lead.Name)
+	ctxText := BuildLeadContext(rec, lead.Name, s.Paths.SkillFile, teamExists) + " " + session.FormatMarker(leadPaneToken)
+	ctxFile := filepath.Join(s.Paths.ContextDir, fmt.Sprintf("%s-%s.md", rec.Key, taskID))
 	if err := os.WriteFile(ctxFile, []byte(ctxText+"\n"), 0o644); err != nil {
 		return TaskResult{}, err
 	}
 
-	argv, err := s.Registry.BuildCommandWithContext(lead.Harness, lead.Model, lead.Reasoning, lead.Permission, ctxText, ctxFile)
+	argv, err := s.Registry.BuildCommandWithOptions(config.CommandOptions{
+		Harness:     lead.Harness,
+		Model:       lead.Model,
+		Reasoning:   lead.Reasoning,
+		Permission:  lead.Permission,
+		ContextText: ctxText,
+		ContextFile: ctxFile,
+		SessionID:   leadSessionID,
+	})
 	if err != nil {
 		return TaskResult{}, err
 	}
@@ -220,7 +232,65 @@ func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string,
 	if err := s.Client.SetBlockLabel(blk.ID, "@"+lead.Name); err != nil {
 		return TaskResult{}, err
 	}
-	registry.Agents[blk.ID] = &state.Agent{Project: rec.Key, Root: rec.Root, Task: taskSlug, Session: sessionID, Window: win.ID, Block: blk.ID, Alias: "@" + lead.Name, Lead: true, Lifecycle: "teammate", Harness: lead.Harness, Phase: "ready", Updated: time.Now().UTC()}
+	now := time.Now().UTC()
+	registry.Agents[blk.ID] = &state.Agent{
+		Project:        rec.Key,
+		Root:           rec.Root,
+		Task:           taskSlug,
+		TaskID:         taskID,
+		PaneToken:      leadPaneToken,
+		AgentSessionID: leadSessionID,
+		Model:          lead.Model,
+		Reasoning:      lead.Reasoning,
+		Permission:     lead.Permission,
+		WorkDir:        workDir,
+		Repo:           lead.Repo,
+		Session:        sessionID,
+		Window:         win.ID,
+		Block:          blk.ID,
+		Alias:          "@" + lead.Name,
+		Lead:           true,
+		Lifecycle:      "teammate",
+		Harness:        lead.Harness,
+		Phase:          "ready",
+		Updated:        now,
+	}
+	registry.Tasks[taskID] = &state.Task{
+		ID:        taskID,
+		Name:      slug,
+		Project:   rec.Key,
+		Root:      rec.Root,
+		WorkDir:   workDir,
+		TeamFile:  rec.TeamFile,
+		SessionID: sessionID,
+		WindowID:  win.ID,
+		Manual:    false,
+		Status:    state.TaskStatusActive,
+		Layout: state.TaskLayout{
+			ShowBoard:       false,
+			LeadWorkerRatio: 0.65,
+		},
+		Panes: []state.TaskPane{{
+			Order:          0,
+			Alias:          "@" + lead.Name,
+			Member:         lead.Name,
+			Lead:           true,
+			Harness:        lead.Harness,
+			Model:          lead.Model,
+			Reasoning:      lead.Reasoning,
+			Permission:     lead.Permission,
+			Lifecycle:      "teammate",
+			Repo:           lead.Repo,
+			WorkDir:        workDir,
+			ContextFile:    ctxFile,
+			BlockID:        blk.ID,
+			PaneToken:      leadPaneToken,
+			AgentSessionID: leadSessionID,
+			StartedAt:      now,
+		}},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
 	if err := registry.Save(); err != nil {
 		return TaskResult{}, err
 	}
@@ -434,6 +504,11 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 			return SpawnResult{}, err
 		}
 	}
+	taskID := lead.TaskID
+	if taskID == "" {
+		taskID = lead.Task
+	}
+	var workerSessionID, workerPaneToken, contextPath string
 	if opts.Assignment != "" {
 		if !lead.Manual || lead.Block != opts.Parent || member.Name == tm.Lead {
 			return SpawnResult{}, fmt.Errorf("only the active lead can delegate to a worker")
@@ -443,18 +518,41 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 			return SpawnResult{}, err
 		}
 		lifecycle = "ephemeral"
-	} else if lead.Manual {
-		prompt := fmt.Sprintf("You are %s (%s), an equal, persistent peer in this Rex tab. %s coordinates the work. Read %s. Talk directly to any member, share progress and ask questions while working. Never launch subagents or terminate after finishing. ", alias, member.Role, lead.Alias, s.Paths.SkillFile) + peerProtocol
-		path := filepath.Join(s.Paths.ContextDir, rec.Key+"-"+lead.Task+"-"+config.SanitizeSlug(alias)+".md")
-		if name == "reviewer" {
-			prompt += " Review only. Do not modify project files."
-		}
-		if err := os.WriteFile(path, []byte(prompt), 0600); err != nil {
-			return SpawnResult{}, err
-		}
-		argv, err = s.Registry.BuildCommandWithContext(member.Harness, model, reasoning, permission, prompt, path)
-		if err != nil {
-			return SpawnResult{}, err
+	} else {
+		workerSessionID, workerPaneToken = session.Prepare(member.Harness, s.Paths.SessionsDir, taskID, alias)
+		if lead.Manual {
+			prompt := fmt.Sprintf("You are %s (%s), an equal, persistent peer in this Rex tab. %s coordinates the work. Read %s. Talk directly to any member, share progress and ask questions while working. Never launch subagents or terminate after finishing. ", alias, member.Role, lead.Alias, s.Paths.SkillFile) + peerProtocol
+			contextPath = filepath.Join(s.Paths.ContextDir, rec.Key+"-"+lead.Task+"-"+config.SanitizeSlug(alias)+".md")
+			if name == "reviewer" {
+				prompt += " Review only. Do not modify project files."
+			}
+			prompt += " " + session.FormatMarker(workerPaneToken)
+			if err := os.WriteFile(contextPath, []byte(prompt), 0600); err != nil {
+				return SpawnResult{}, err
+			}
+			argv, err = s.Registry.BuildCommandWithOptions(config.CommandOptions{
+				Harness:     member.Harness,
+				Model:       model,
+				Reasoning:   reasoning,
+				Permission:  permission,
+				ContextText: prompt,
+				ContextFile: contextPath,
+				SessionID:   workerSessionID,
+			})
+			if err != nil {
+				return SpawnResult{}, err
+			}
+		} else if workerSessionID != "" {
+			argv, err = s.Registry.BuildCommandWithOptions(config.CommandOptions{
+				Harness:    member.Harness,
+				Model:      model,
+				Reasoning:  reasoning,
+				Permission: permission,
+				SessionID:  workerSessionID,
+			})
+			if err != nil {
+				return SpawnResult{}, err
+			}
 		}
 	}
 	if lead.Manual && permission == "collaborate" && opts.Assignment == "" {
@@ -485,9 +583,71 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 	if blk.ID == "" || registry.Agents[blk.ID] != nil {
 		return SpawnResult{}, fmt.Errorf("invalid new pane ID")
 	}
-	registry.Agents[blk.ID] = &state.Agent{Project: rec.Key, Root: rec.Root, Task: lead.Task, Session: opts.SessionID, Window: opts.WindowID, Block: blk.ID, Parent: opts.Parent, Assignment: opts.Assignment, Alias: alias, Lifecycle: lifecycle, Harness: member.Harness, Phase: "ready", Updated: time.Now().UTC()}
+	now := time.Now().UTC()
+	registry.Agents[blk.ID] = &state.Agent{
+		Project:        rec.Key,
+		Root:           rec.Root,
+		Task:           lead.Task,
+		TaskID:         taskID,
+		PaneToken:      workerPaneToken,
+		AgentSessionID: workerSessionID,
+		Model:          model,
+		Reasoning:      reasoning,
+		Permission:     permission,
+		WorkDir:        cwd,
+		Repo:           repo,
+		Parent:         opts.Parent,
+		Assignment:     opts.Assignment,
+		Session:        opts.SessionID,
+		Window:         opts.WindowID,
+		Block:          blk.ID,
+		Alias:          alias,
+		Lifecycle:      lifecycle,
+		Harness:        member.Harness,
+		Phase:          "ready",
+		Updated:        now,
+	}
 	if opts.Assignment != "" {
 		registry.Agents[blk.ID].Phase = "working"
+	} else {
+		task := registry.Tasks[taskID]
+		if task == nil {
+			task = registry.FindTaskByWindow(opts.SessionID, opts.WindowID)
+		}
+		if task != nil {
+			liveBlockIDs := map[string]bool{}
+			for _, b := range blocks {
+				liveBlockIDs[b.ID] = true
+			}
+			maxOrder := 0
+			for i := range task.Panes {
+				if task.Panes[i].Order > maxOrder {
+					maxOrder = task.Panes[i].Order
+				}
+				if !task.Panes[i].Closed && task.Panes[i].BlockID != "" && !liveBlockIDs[task.Panes[i].BlockID] {
+					task.Panes[i].Closed = true
+				}
+			}
+			task.Panes = append(task.Panes, state.TaskPane{
+				Order:          maxOrder + 1,
+				Alias:          alias,
+				Member:         name,
+				Lead:           false,
+				Harness:        member.Harness,
+				Model:          model,
+				Reasoning:      reasoning,
+				Permission:     permission,
+				Lifecycle:      lifecycle,
+				Repo:           repo,
+				WorkDir:        cwd,
+				ContextFile:    contextPath,
+				BlockID:        blk.ID,
+				PaneToken:      workerPaneToken,
+				AgentSessionID: workerSessionID,
+				StartedAt:      now,
+			})
+			task.UpdatedAt = now
+		}
 	}
 	if err := registry.Save(); err != nil {
 		return SpawnResult{}, err
@@ -507,6 +667,13 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 		current, err := s.Client.GetBlock(victim.ID)
 		if err == nil && registry.Agents[victim.ID].Matches(current) && (current.ProgramStatus == rex.StatusIdle || current.ProgramStatus == rex.StatusDone) && s.Client.CloseBlock(victim.ID) == nil {
 			registry.Agents[victim.ID].Released = true
+			if task := registry.Tasks[taskID]; task != nil {
+				for i := range task.Panes {
+					if task.Panes[i].BlockID == victim.ID {
+						task.Panes[i].Closed = true
+					}
+				}
+			}
 			recycled = true
 			if err := registry.Save(); err != nil {
 				return SpawnResult{}, err

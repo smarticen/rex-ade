@@ -40,21 +40,39 @@ func (manager *Manager) Room(id string) ([]string, []Message, error) {
 	}
 	var messages []Message
 	seen := map[string]bool{}
+	agentTaskID := agent.TaskID
+	if agentTaskID == "" {
+		agentTaskID = agent.Task
+	}
 	for _, message := range registry.Messages {
 		sender := registry.Agents[message.FromBlock]
-		if message.Group != "" && sender != nil && sender.Session == agent.Session && sender.Window == agent.Window && sender.Project == agent.Project && sender.Task == agent.Task {
+		msgTaskID := message.TaskID
+		if msgTaskID == "" && sender != nil {
+			if sender.TaskID != "" {
+				msgTaskID = sender.TaskID
+			} else {
+				msgTaskID = sender.Task
+			}
+		}
+		sameTask := agentTaskID != "" && msgTaskID != "" && msgTaskID == agentTaskID
+		sameWindow := sender != nil && sender.Session == agent.Session && sender.Window == agent.Window && sender.Project == agent.Project && sender.Task == agent.Task
+		if message.Group != "" && (sameTask || sameWindow) {
 			if !seen[message.Group] {
 				seen[message.Group] = true
 				message.ToAlias = "@all"
 				messages = append(messages, message)
 			}
-		} else if message.FromBlock == id || message.ToBlock == id {
+		} else if message.FromBlock == id || message.ToBlock == id || (sameTask && (strings.EqualFold(message.FromAlias, agent.Alias) || strings.EqualFold(message.ToAlias, agent.Alias))) {
 			messages = append(messages, message)
 		}
 	}
 	return recipients, messages, nil
 }
 func (manager *Manager) Say(id, body string) error {
+	return manager.SayWithMode(id, body, "")
+}
+
+func (manager *Manager) SayWithMode(id, body, mode string) error {
 	recipients, _, err := manager.Room(id)
 	if err != nil {
 		return err
@@ -65,7 +83,7 @@ func (manager *Manager) Say(id, body string) error {
 	group := newMsgID()
 	var failures []string
 	for _, peer := range recipients {
-		if _, err := manager.Send(Message{FromBlock: id, ToBlock: peer, Body: body, Group: group}); err != nil {
+		if _, err := manager.Send(Message{FromBlock: id, ToBlock: peer, Body: body, Group: group, Mode: mode}); err != nil {
 			failures = append(failures, err.Error())
 		}
 	}

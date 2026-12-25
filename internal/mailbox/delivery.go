@@ -55,14 +55,25 @@ func (manager *Manager) Drain(id string) (bool, error) {
 	if err != nil || !target.Matches(block) {
 		return false, err
 	}
-	if block.ProgramStatus == rex.StatusWorking || block.ProgramStatus == rex.StatusBlocked {
+	if block.ProgramStatus == rex.StatusBlocked {
 		if target.Awaiting {
 			target.Awaiting = false
 			err = registry.Save()
 		}
 		return true, err
 	}
-	if _, err = manager.dispatch(registry, target); err != nil {
+	if block.ProgramStatus == rex.StatusWorking {
+		if target.Awaiting {
+			target.Awaiting = false
+			if err = registry.Save(); err != nil {
+				return true, err
+			}
+		}
+		if !manager.canSteer(target, *pending) {
+			return true, nil
+		}
+	}
+	if _, _, err = manager.dispatch(registry, target); err != nil {
 		return false, err
 	}
 	return registry.Pending(id) != nil, nil

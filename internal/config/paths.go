@@ -21,6 +21,7 @@ type Paths struct {
 	TeamsDir     string
 	SnapshotsDir string
 	ContextDir   string
+	SessionsDir  string
 	InboxDir     string
 	DeliveredDir string
 	HarnessesCfg string
@@ -63,6 +64,7 @@ func NewPaths(cfgRoot, stateRoot string) Paths {
 		TeamsDir:     teamsDir,
 		SnapshotsDir: filepath.Join(teamsDir, ".snapshots"),
 		ContextDir:   filepath.Join(stateRoot, "ctx"),
+		SessionsDir:  filepath.Join(stateRoot, "sessions"),
 		InboxDir:     filepath.Join(stateRoot, "inbox"),
 		DeliveredDir: filepath.Join(stateRoot, "delivered"),
 		HarnessesCfg: filepath.Join(cfgRoot, "harnesses.toml"),
@@ -79,6 +81,7 @@ func (p Paths) EnsureDirs() error {
 		p.TeamsDir,
 		p.SnapshotsDir,
 		p.ContextDir,
+		p.SessionsDir,
 		p.InboxDir,
 		p.DeliveredDir,
 	}
