@@ -152,11 +152,14 @@ workflow:
 		},
 	})
 
-	if snap.TeamSource != "team.md" || snap.ActiveCount != 2 || snap.TotalCount != 3 {
+	if snap.TeamSource != "team.md" || snap.ActiveCount != 2 || snap.TotalCount != 2 {
 		t.Fatalf("unexpected snapshot counts/source: %+v", snap)
 	}
 	if len(snap.Repos) != 2 || snap.Repos[0].Branch != "main" || len(snap.Repos[0].ActiveRoles) != 1 || snap.Repos[0].ActiveRoles[0] != "@coder" {
 		t.Fatalf("unexpected repos: %+v", snap.Repos)
+	}
+	if len(snap.Members) != 2 {
+		t.Fatalf("expected only active members, got %+v", snap.Members)
 	}
 	if snap.Members[0].Alias != "@architect" || !snap.Members[0].Active {
 		t.Fatalf("expected active lead first, got %+v", snap.Members)
@@ -164,14 +167,112 @@ workflow:
 	if snap.Members[1].Alias != "@coder" || snap.Members[1].RexStatus != rex.StatusWorking || snap.Members[1].Pending != 1 {
 		t.Fatalf("unexpected coder status: %+v", snap.Members[1])
 	}
-	if snap.Members[2].Alias != "@reviewer" || snap.Members[2].Active {
-		t.Fatalf("expected standby reviewer, got %+v", snap.Members[2])
+	for _, m := range snap.Members {
+		if m.Alias == "@reviewer" {
+			t.Fatalf("expected unspawned @reviewer to be omitted, got %+v", snap.Members)
+		}
 	}
 	if len(snap.Recent) != 2 || snap.Recent[0].To != "@all" || !snap.Recent[0].Group {
 		t.Fatalf("expected deduplicated broadcast + direct msg, got %+v", snap.Recent)
 	}
-	if !snap.Workflow[1].Active || !snap.Workflow[1].Recent || snap.Workflow[2].Active {
-		t.Fatalf("unexpected workflow edge annotations: %+v", snap.Workflow)
+	if len(snap.Workflow) != 2 || snap.Workflow[0].From != "user" || snap.Workflow[0].To != "architect" || !snap.Workflow[1].Active || !snap.Workflow[1].Recent || snap.Workflow[1].To != "coder" {
+		t.Fatalf("unexpected filtered workflow edges: %+v", snap.Workflow)
+	}
+}
+
+func TestCollectLeadOnlyAndDynamicMember(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.NewPaths(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "state"))
+	repo := filepath.Join(tmp, "solo-repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reg, _ := config.LoadHarnessRegistry("", mockLookPath("codex"))
+
+	mc := rex.NewMockClient()
+	ses, _ := mc.CreateSession("proj:solo", repo)
+	win, leadBlk, _ := mc.CreateWindow(ses.ID, "tab-1", repo, nil, nil)
+	_ = mc.SetBlockLabel(leadBlk.ID, "@architect")
+	leadBlk.Label = "@architect"
+	leadBlk.ProgramStatus = rex.StatusIdle
+	mc.Blocks[leadBlk.ID] = leadBlk
+
+	store, err := state.Open(paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	store.Agents[leadBlk.ID] = &state.Agent{
+		Project: "solo", Root: repo, Task: "tab-1",
+		Session: ses.ID, Window: win.ID, Block: leadBlk.ID,
+		Alias: "@architect", Lead: true, Lifecycle: "teammate", Harness: "codex", Phase: "ready", Updated: now,
+	}
+	if err := store.Save(); err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	store.Close()
+
+	// Only @architect is active with no team.md (default fallback has coder/reviewer).
+	snap := Collect(CollectOptions{
+		Paths:     paths,
+		Registry:  reg,
+		Client:    mc,
+		Root:      repo,
+		SessionID: ses.ID,
+		WindowID:  win.ID,
+		Now:       func() time.Time { return now },
+		GitBranch: func(string) string { return "main" },
+	})
+	if snap.ActiveCount != 1 || snap.TotalCount != 1 || len(snap.Members) != 1 || snap.Members[0].Alias != "@architect" {
+		t.Fatalf("expected only @architect active, got %+v", snap.Members)
+	}
+	if len(snap.Workflow) != 1 || snap.Workflow[0].From != "user" || snap.Workflow[0].To != "architect" || !snap.Workflow[0].Active {
+		t.Fatalf("expected only user->architect edge, got %+v", snap.Workflow)
+	}
+	rendered := Render(snap, RenderOptions{Width: 26, Height: 24, Color: false})
+	if !strings.Contains(rendered, "MEMBERS (1)") {
+		t.Fatalf("expected MEMBERS (1) header, got:\n%s", rendered)
+	}
+
+	// Dynamically spawned custom member not listed in workflow gets a synthesized edge.
+	testerBlk, _ := mc.SplitBlock(rex.SplitRequest{SessionID: ses.ID, WindowID: win.ID, Label: "@tester"})
+	store, err = state.Open(paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Agents[testerBlk.ID] = &state.Agent{
+		Project: "solo", Root: repo, Task: "tab-1",
+		Session: ses.ID, Window: win.ID, Block: testerBlk.ID,
+		Alias: "@tester", Lifecycle: "teammate", Harness: "codex", Phase: "working", Updated: now,
+	}
+	if err := store.Save(); err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	store.Close()
+
+	snap2 := Collect(CollectOptions{
+		Paths:     paths,
+		Registry:  reg,
+		Client:    mc,
+		Root:      repo,
+		SessionID: ses.ID,
+		WindowID:  win.ID,
+		Now:       func() time.Time { return now },
+		GitBranch: func(string) string { return "main" },
+	})
+	if snap2.ActiveCount != 2 || snap2.TotalCount != 2 || len(snap2.Members) != 2 {
+		t.Fatalf("expected 2 active members, got %+v", snap2.Members)
+	}
+	foundEdge := false
+	for _, e := range snap2.Workflow {
+		if e.From == "architect" && e.To == "tester" && e.Active {
+			foundEdge = true
+		}
+	}
+	if !foundEdge {
+		t.Fatalf("expected synthesized architect->tester edge, got %+v", snap2.Workflow)
 	}
 }
 
@@ -190,7 +291,7 @@ func TestCollectDefaultAndMalformedTeam(t *testing.T) {
 		Root:      repo,
 		GitBranch: func(string) string { return "main" },
 	})
-	if snap.TeamSource != "default" || len(snap.Repos) != 1 || snap.Repos[0].Branch != "main" {
+	if snap.TeamSource != "default" || len(snap.Repos) != 1 || snap.Repos[0].Branch != "main" || len(snap.Members) != 1 || snap.Members[0].Alias != "@architect" {
 		t.Fatalf("unexpected default snapshot: %+v", snap)
 	}
 
@@ -237,7 +338,7 @@ func TestRenderBoundsWithCJK(t *testing.T) {
 		},
 	}
 
-	for _, dims := range [][2]int{{28, 18}, {34, 30}, {48, 30}} {
+	for _, dims := range [][2]int{{22, 18}, {28, 18}, {34, 30}, {48, 30}} {
 		w, h := dims[0], dims[1]
 		out := Render(snap, RenderOptions{Width: w, Height: h, Color: true})
 		lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")

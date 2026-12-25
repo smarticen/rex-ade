@@ -380,9 +380,20 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 
 	direction := "right"
 	anchorBlock := lead.Block
+	ratio := 35
 	if len(workers) > 0 {
 		direction = "down"
 		anchorBlock = workers[len(workers)-1].ID
+		ratio = 0
+	}
+	boardPresent := false
+	if lead.BoardBlock != "" {
+		for _, block := range blocks {
+			if block.ID == lead.BoardBlock {
+				boardPresent = true
+				break
+			}
+		}
 	}
 
 	cwd := opts.WorkDir
@@ -460,6 +471,7 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 		WindowID:    opts.WindowID,
 		AnchorBlock: anchorBlock,
 		Direction:   direction,
+		Ratio:       ratio,
 		Label:       alias,
 		Cwd:         cwd,
 		Command:     argv,
@@ -479,6 +491,16 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 	}
 	if err := registry.Save(); err != nil {
 		return SpawnResult{}, err
+	}
+	if len(workers) == 0 {
+		_ = s.Client.ResizePane(opts.SessionID, "horizontal", lead.Block, blk.ID, 0.65)
+	}
+	if boardPresent {
+		br := lead.BoardRatio
+		if br <= 0 {
+			br = tm.Layout.EffectiveBoardRatio()
+		}
+		_ = s.Client.ResizePane(opts.SessionID, "horizontal", lead.BoardBlock, lead.Block, float64(br)/100.0)
 	}
 	recycled := false
 	if victim != nil {

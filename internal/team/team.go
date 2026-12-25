@@ -18,7 +18,7 @@ type LayoutConfig struct {
 	MaxPanes        int    // max concurrent sidebar worker panes (default 3)
 	DefaultWorktree bool   // whether new tasks create git worktrees by default
 	Board           *bool  // nil defaults to true (show leftmost workflow pane on start)
-	BoardRatio      int    // width percentage of leftmost workflow pane (0 defaults to 22; range 10..45)
+	BoardRatio      int    // width percentage of leftmost workflow pane (0 defaults to 16; range 10..45)
 }
 
 // ShowBoard reports whether rex-ade start should open the leftmost collaboration workflow pane.
@@ -29,10 +29,10 @@ func (l LayoutConfig) ShowBoard() bool {
 	return *l.Board
 }
 
-// EffectiveBoardRatio returns the workflow pane width percentage, defaulting to 22.
+// EffectiveBoardRatio returns the workflow pane width percentage, defaulting to 16.
 func (l LayoutConfig) EffectiveBoardRatio() int {
 	if l.BoardRatio <= 0 {
-		return 22
+		return 16
 	}
 	return l.BoardRatio
 }
@@ -231,7 +231,7 @@ func DefaultTeam(reg *config.HarnessRegistry) (*Team, error) {
 			Mode:            "sidebar",
 			MaxPanes:        3,
 			DefaultWorktree: false,
-			BoardRatio:      22,
+			BoardRatio:      16,
 		},
 		Lead: "architect",
 		Members: map[string]Member{

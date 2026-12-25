@@ -127,7 +127,7 @@ func TestWorkflowRoundTripAndLayoutBoard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tm.Layout.EffectiveBoardRatio() != 22 || !tm.Layout.ShowBoard() {
+	if tm.Layout.EffectiveBoardRatio() != 16 || !tm.Layout.ShowBoard() {
 		t.Fatalf("unexpected default board config: %+v", tm.Layout)
 	}
 	if len(tm.Workflow) != 5 {
@@ -137,7 +137,7 @@ func TestWorkflowRoundTripAndLayoutBoard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse(Render()) failed: %v", err)
 	}
-	if parsed.Layout.BoardRatio != 22 || !parsed.Layout.ShowBoard() {
+	if parsed.Layout.BoardRatio != 16 || !parsed.Layout.ShowBoard() {
 		t.Fatalf("board layout lost on round-trip: %+v", parsed.Layout)
 	}
 	if len(parsed.Workflow) != len(tm.Workflow) {

@@ -30,7 +30,7 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
-  board_ratio: 22
+  board_ratio: 16
 lead: architect
 members:
   architect:
@@ -70,7 +70,7 @@ workflow:
 
 Field constraints:
 - `layout.board`: optional bool (default `true`); controls whether `rex-ade start` opens the leftmost `workflow` pane.
-- `layout.board_ratio`: optional int `10..45` (default `22`); width percentage of the leftmost `workflow` pane.
+- `layout.board_ratio`: optional int `10..45` (default `16`); width percentage of the leftmost `workflow` sidebar.
 - `harness`: must be an installed harness from `rex-ade doctor --json` (`codex`, `claude`, `agy`, `dsh`, `opencode`, `pi`).
 - `reasoning`: `low` | `medium` | `high` | `xhigh`.
 - `permission`: `full` (default, no approval prompts) | `auto` | `readonly`.

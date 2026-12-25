@@ -4,7 +4,7 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
-  board_ratio: 22
+  board_ratio: 16
 lead: architect
 members:
   architect:

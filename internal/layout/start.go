@@ -31,10 +31,11 @@ func (scheduler *Scheduler) currentTeam(record config.ProjectRecord) (*team.Team
 	return defaults, nil
 }
 
-// StartOptions controls optional workflow board pane behavior for rex-ade start.
+// StartOptions controls optional workflow board pane and launcher shell behavior for rex-ade start.
 type StartOptions struct {
 	NoBoard    bool
 	BoardRatio int
+	KeepShell  bool
 }
 
 func (scheduler *Scheduler) Start(blockID, root string, members []string) ([]rex.Block, error) {
@@ -95,7 +96,54 @@ func (scheduler *Scheduler) StartWithOptions(blockID, root string, members []str
 		}
 		started = append(started, worker.Block)
 	}
+	boardRatio := opts.BoardRatio
+	if boardRatio <= 0 {
+		boardRatio = roster.Layout.EffectiveBoardRatio()
+	}
+	firstWorkerID := ""
+	if len(started) > 1 {
+		firstWorkerID = started[1].ID
+	}
+	scheduler.applyStartLayout(anchor, lead, firstWorkerID, boardRatio, opts.KeepShell)
 	return started, nil
+}
+
+func (scheduler *Scheduler) applyStartLayout(anchor rex.Block, lead TaskResult, firstWorkerID string, boardRatio int, keepShell bool) {
+	sid := anchor.SessionID
+	leadID := lead.LeadBlock.ID
+	boardID := lead.BoardBlock.ID
+	boardFrac := float64(boardRatio) / 100.0
+
+	if keepShell {
+		_ = scheduler.Client.ResizePane(sid, "horizontal", leadID, anchor.ID, 0.76)
+		if boardID != "" {
+			inner := boardFrac / 0.76
+			if inner < 0.10 {
+				inner = 0.10
+			} else if inner > 0.60 {
+				inner = 0.60
+			}
+			_ = scheduler.Client.ResizePane(sid, "horizontal", boardID, leadID, inner)
+		}
+		if firstWorkerID != "" {
+			_ = scheduler.Client.ResizePane(sid, "horizontal", leadID, firstWorkerID, 0.65)
+		}
+		return
+	}
+
+	if boardID != "" {
+		_ = scheduler.Client.ResizePane(sid, "horizontal", boardID, leadID, boardFrac)
+	}
+	if firstWorkerID != "" {
+		_ = scheduler.Client.ResizePane(sid, "horizontal", leadID, firstWorkerID, 0.65)
+	}
+	_ = scheduler.Client.CloseBlock(anchor.ID)
+	if boardID != "" {
+		_ = scheduler.Client.ResizePane(sid, "horizontal", boardID, leadID, boardFrac)
+	}
+	if firstWorkerID != "" {
+		_ = scheduler.Client.ResizePane(sid, "horizontal", leadID, firstWorkerID, 0.65)
+	}
 }
 
 func formatWorkflowPrompt(roster *team.Team) string {
@@ -206,12 +254,36 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 	}
 	env := map[string]string{"REX_ADE_ROOT": record.Root, "REX_ADE_TASK": task, "REX_ADE_ROLE": lead.Name, "REX_ADE_TEAM_FILE": record.TeamFile, "REX_ADE_PROJECT": record.Key, "REX_ADE_SKILL": scheduler.Paths.SkillFile, "REX_ADE_REPOS": strings.Join(record.Repos, ",")}
 
-	var boardBlock rex.Block
-	if roster.Layout.ShowBoard() && !opts.NoBoard {
-		boardRatio := opts.BoardRatio
-		if boardRatio <= 0 {
-			boardRatio = roster.Layout.EffectiveBoardRatio()
+	showBoard := roster.Layout.ShowBoard() && !opts.NoBoard
+	boardRatio := opts.BoardRatio
+	if boardRatio <= 0 {
+		boardRatio = roster.Layout.EffectiveBoardRatio()
+	}
+
+	block, err := scheduler.Client.SplitBlock(rex.SplitRequest{
+		SessionID:   anchor.SessionID,
+		WindowID:    anchor.WindowID,
+		AnchorBlock: anchor.ID,
+		Direction:   "left",
+		Ratio:       72,
+		Label:       roles[0],
+		Cwd:         cwd,
+		Command:     command,
+		Env:         env,
+		Focus:       true,
+	})
+	if err != nil {
+		return TaskResult{}, err
+	}
+	if block.ID == "" || block.ID == anchor.ID || registry.Agents[block.ID] != nil || block.WindowID != anchor.WindowID || block.SessionID != anchor.SessionID || block.Label != roles[0] {
+		if block.ID != "" && block.ID != anchor.ID {
+			_ = scheduler.Client.CloseBlock(block.ID)
 		}
+		return TaskResult{}, fmt.Errorf("unexpected lead pane identity")
+	}
+
+	var boardBlock rex.Block
+	if showBoard {
 		binary, execErr := os.Executable()
 		if execErr != nil || binary == "" {
 			binary = "rex-ade"
@@ -223,7 +295,7 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		boardBlock, err = scheduler.Client.SplitBlock(rex.SplitRequest{
 			SessionID:   anchor.SessionID,
 			WindowID:    anchor.WindowID,
-			AnchorBlock: anchor.ID,
+			AnchorBlock: block.ID,
 			Direction:   "left",
 			Ratio:       boardRatio,
 			Label:       pickBoardLabel(blocks),
@@ -233,38 +305,22 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 			Focus:       false,
 		})
 		if err != nil {
+			_ = scheduler.Client.CloseBlock(block.ID)
 			return TaskResult{}, err
 		}
 	}
 
-	block, err := scheduler.Client.SplitBlock(rex.SplitRequest{
-		SessionID:   anchor.SessionID,
-		WindowID:    anchor.WindowID,
-		AnchorBlock: anchor.ID,
-		Direction:   "right",
-		Label:       roles[0],
-		Cwd:         cwd,
-		Command:     command,
-		Env:         env,
-		Focus:       true,
-	})
-	if err != nil {
-		if boardBlock.ID != "" {
-			_ = scheduler.Client.CloseBlock(boardBlock.ID)
-		}
-		return TaskResult{}, err
+	agentRecord := &state.Agent{Project: record.Key, Root: record.Root, Task: task, Session: anchor.SessionID, Window: anchor.WindowID, Block: block.ID, Alias: block.Label, Lead: true, Manual: true, Lifecycle: "teammate", Harness: lead.Harness, Phase: "ready", Updated: time.Now().UTC()}
+	if boardBlock.ID != "" {
+		agentRecord.BoardBlock = boardBlock.ID
+		agentRecord.BoardRatio = boardRatio
 	}
-	if block.ID == "" || block.ID == anchor.ID || registry.Agents[block.ID] != nil || block.WindowID != anchor.WindowID || block.SessionID != anchor.SessionID || block.Label != roles[0] {
-		if boardBlock.ID != "" {
-			_ = scheduler.Client.CloseBlock(boardBlock.ID)
-		}
-		return TaskResult{}, fmt.Errorf("unexpected lead pane identity")
-	}
-	registry.Agents[block.ID] = &state.Agent{Project: record.Key, Root: record.Root, Task: task, Session: anchor.SessionID, Window: anchor.WindowID, Block: block.ID, Alias: block.Label, Lead: true, Manual: true, Lifecycle: "teammate", Harness: lead.Harness, Phase: "ready", Updated: time.Now().UTC()}
+	registry.Agents[block.ID] = agentRecord
 	if err := registry.Save(); err != nil {
 		if boardBlock.ID != "" {
 			_ = scheduler.Client.CloseBlock(boardBlock.ID)
 		}
+		_ = scheduler.Client.CloseBlock(block.ID)
 		return TaskResult{}, err
 	}
 	return TaskResult{LeadBlock: block, BoardBlock: boardBlock, WorkDir: cwd}, nil

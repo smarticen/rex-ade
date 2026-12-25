@@ -168,7 +168,10 @@ func buildRepos(snap Snapshot, width int, pal palette) []string {
 }
 
 func buildMembers(snap Snapshot, width int, pal palette, showSubtitle bool) []string {
-	header := fmt.Sprintf("MEMBERS (%d/%d)", snap.ActiveCount, snap.TotalCount)
+	header := fmt.Sprintf("MEMBERS (%d)", snap.ActiveCount)
+	if snap.TotalCount != snap.ActiveCount {
+		header = fmt.Sprintf("MEMBERS (%d/%d)", snap.ActiveCount, snap.TotalCount)
+	}
 	lines := []string{pal.bold(truncateWidth(header, width))}
 	for _, m := range snap.Members {
 		icon, colorFn := memberIndicator(m, pal)

@@ -132,3 +132,44 @@ esac
 		t.Fatalf("expected fallback block:3, got %+v err=%v", blk, err)
 	}
 }
+
+func TestCLIResizePane(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	path := filepath.Join(t.TempDir(), "rex")
+	script := `#!/bin/sh
+case "$*" in
+ 'api call -s session:1 session.resize_pane {"after_block_id":"block:2","before_block_id":"block:1","direction":"horizontal","ratio":0.16,"session_id":"session:1"}')
+   echo '{"revision":2}'
+   ;;
+ *)
+   echo "unexpected args: $*" >&2
+   exit 1
+   ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := CLIClient{Bin: path}
+	if err := client.ResizePane("session:1", "horizontal", "block:1", "block:2", 0.16); err != nil {
+		t.Fatalf("ResizePane failed: %v", err)
+	}
+	for _, tc := range []struct {
+		name, sid, dir, before, after string
+		ratio                         float64
+	}{
+		{"empty session", "", "horizontal", "b1", "b2", 0.2},
+		{"empty before", "s1", "horizontal", "", "b2", 0.2},
+		{"empty after", "s1", "horizontal", "b1", "", 0.2},
+		{"same blocks", "s1", "horizontal", "b1", "b1", 0.2},
+		{"bad direction", "s1", "left", "b1", "b2", 0.2},
+		{"ratio zero", "s1", "horizontal", "b1", "b2", 0},
+		{"ratio one", "s1", "horizontal", "b1", "b2", 1},
+	} {
+		if err := client.ResizePane(tc.sid, tc.dir, tc.before, tc.after, tc.ratio); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
+	}
+}
