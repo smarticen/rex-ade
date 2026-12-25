@@ -22,7 +22,7 @@ sequenceDiagram
 
 ## 身份与生命周期
 
-手动创建的窗口是协作边界。调度器以会话、窗口和 Block ID 标识已登记成员。`rex-ade start` 会先在锚点左侧拆分协调者（占据主工作区），再在协调者左侧按 `layout.board_ratio`（默认 `16`）拆分窄宽度的 `workflow` 侧边栏运行 `rex-ade board`（不计入 `max_panes`，不加入消息成员表，且默认只显示当前标签页活跃成员与相关协作流），最后默认关闭原启动终端（`--keep-shell` 可将其留在最右侧）并通过 `session.resize_pane` 维持比例。后续成员窗格显式锚定在协调者右侧或上一个成员窗格下方，形成 `[ workflow | @architect | 成员列 ]`。别名供人和 Agent 寻址。协调者负责分工，各成员都可直接发送消息。任务完成和程序空闲分别记录，完成一轮不会清空长驻成员的上下文。
+手动创建的窗口是协作边界。调度器以会话、窗口和 Block ID 标识已登记成员。每个任务标签页默认以空白群聊启动，绑定独立的 `team_file`（`~/.config/rex-ade/teams/<project>--<task>.md`），不再使用内置默认团队或项目级共享 `team.md`。`rex-ade start` 会先在锚点左侧拆分默认主控 `@lead`（占据主工作区），再在主控左侧按 `board_ratio`（默认 `16`）拆分窄宽度的 `workflow` 侧边栏运行 `rex-ade board --team-file <taskTeamFile>`（不计入 `max_panes`，不加入消息成员表，初始显示 `@lead` 与 `(no team.md yet)`），最后默认关闭原启动终端（`--keep-shell` 可将其留在最右侧）并通过 `session.resize_pane` 维持比例。后续由 `@lead` 编写 `team.md` 并拉起的成员窗格显式锚定在主控右侧或上一个成员窗格下方，形成 `[ workflow | @lead | 成员列 ]`。别名供人和 Agent 寻址。协调者负责分工，各成员都可直接发送消息。任务完成和程序空闲分别记录，完成一轮不会清空长驻成员的上下文。
 
 ## 消息路径
 
@@ -32,7 +32,7 @@ sequenceDiagram
 
 | 路径 | 职责 |
 | --- | --- |
-| [assets.go](../assets.go) | 内嵌 Lua 插件、状态钩子、Skill 与默认团队模板 |
+| [assets.go](../assets.go) | 内嵌 Lua 插件、状态钩子与动态团队 Skill |
 | [cmd/rex-ade](../cmd/rex-ade) | 参数、`setup`、`board`、状态和生命周期命令 |
 | [internal/board](../internal/board) | 仓库/成员/协作流程快照采集、窄宽度 CJK 渲染与实时监听 |
 | [internal/layout](../internal/layout) | 团队启动、左侧流程面板与成员窗格锚定、任务对账/布局恢复、Worktree |

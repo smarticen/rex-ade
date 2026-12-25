@@ -22,16 +22,67 @@ func mockLookPath(bins ...string) config.LookPathFunc {
 	}
 }
 
-func TestDefaultTeamAndRoundTrip(t *testing.T) {
+func sampleTeam() *Team {
+	return &Team{
+		Version: 1,
+		Layout: LayoutConfig{
+			Mode:            "sidebar",
+			MaxPanes:        3,
+			DefaultWorktree: false,
+			BoardRatio:      16,
+		},
+		Lead: "architect",
+		Members: map[string]Member{
+			"architect": {
+				Name:       "architect",
+				Harness:    "codex",
+				Model:      "gpt-5.3-codex",
+				Reasoning:  "high",
+				Permission: "full",
+				Lifecycle:  "teammate",
+				Worktree:   "inherit",
+				Role:       "Coordinator",
+			},
+			"coder": {
+				Name:       "coder",
+				Harness:    "claude",
+				Model:      "claude-sonnet-4-6",
+				Reasoning:  "medium",
+				Permission: "full",
+				Lifecycle:  "ephemeral",
+				Worktree:   "inherit",
+				Role:       "Implementation",
+			},
+			"reviewer": {
+				Name:       "reviewer",
+				Harness:    "codex",
+				Model:      "gpt-5.3-codex",
+				Reasoning:  "high",
+				Permission: "full",
+				Lifecycle:  "ephemeral",
+				Worktree:   "inherit",
+				Readonly:   true,
+				Role:       "Review",
+			},
+		},
+		Workflow: []WorkflowStep{
+			{From: "user", To: "architect", Label: "requirements & delivery"},
+			{From: "architect", To: "coder", Label: "assign & scope"},
+			{From: "architect", To: "reviewer", Label: "review criteria"},
+			{From: "coder", To: "reviewer", Bidirectional: true, Label: "discuss & review"},
+			{From: "reviewer", To: "architect", Label: "review verdict"},
+		},
+		Body: "# 团队协作协议\n- Follow explicit task ownership.\n",
+	}
+}
+
+func TestTeamRoundTrip(t *testing.T) {
 	reg, err := config.LoadHarnessRegistry("", mockLookPath("codex", "claude"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	tm, err := DefaultTeam(reg)
-	if err != nil {
-		t.Fatalf("DefaultTeam failed: %v", err)
-	}
+	tm := sampleTeam()
 	if issues := tm.Validate(reg); len(issues) != 0 {
 		t.Fatalf("expected 0 validation issues, got %v", issues)
 	}
@@ -86,8 +137,7 @@ Use codex and agy.
 func TestSnapshotAndUndo(t *testing.T) {
 	tmp := t.TempDir()
 	paths := config.NewPaths(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "state"))
-	reg, _ := config.LoadHarnessRegistry("", mockLookPath("codex"))
-	tm, _ := DefaultTeam(reg)
+	tm := sampleTeam()
 
 	teamFile := filepath.Join(paths.TeamsDir, "demo-123456.md")
 	if err := SaveWithSnapshot(paths, "demo-123456", teamFile, tm); err != nil {
@@ -119,19 +169,12 @@ func TestSnapshotAndUndo(t *testing.T) {
 }
 
 func TestWorkflowRoundTripAndLayoutBoard(t *testing.T) {
-	reg, err := config.LoadHarnessRegistry("", mockLookPath("codex", "claude"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tm, err := DefaultTeam(reg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tm := sampleTeam()
 	if tm.Layout.EffectiveBoardRatio() != 16 || !tm.Layout.ShowBoard() {
 		t.Fatalf("unexpected default board config: %+v", tm.Layout)
 	}
 	if len(tm.Workflow) != 5 {
-		t.Fatalf("expected 5 default workflow steps, got %d", len(tm.Workflow))
+		t.Fatalf("expected 5 workflow steps, got %d", len(tm.Workflow))
 	}
 	parsed, err := Parse(tm.Render())
 	if err != nil {
@@ -260,10 +303,10 @@ workflow:
 
 	tm.Workflow = nil
 	steps, inferred := tm.EffectiveWorkflow()
-	if !inferred || len(steps) != 4 {
-		t.Fatalf("expected 4 inferred steps, got inferred=%t steps=%+v", inferred, steps)
+	if !inferred || len(steps) != 3 {
+		t.Fatalf("expected 3 inferred steps, got inferred=%t steps=%+v", inferred, steps)
 	}
-	if steps[0].From != "user" || steps[0].To != "architect" || !steps[3].Bidirectional {
+	if steps[0].From != "user" || steps[0].To != "architect" || steps[1].From != "architect" || steps[1].To != "coder" || steps[2].From != "architect" || steps[2].To != "reviewer" {
 		t.Fatalf("unexpected inferred workflow: %+v", steps)
 	}
 }

@@ -173,6 +173,10 @@ func buildMembers(snap Snapshot, width int, pal palette, showSubtitle bool) []st
 		header = fmt.Sprintf("MEMBERS (%d/%d)", snap.ActiveCount, snap.TotalCount)
 	}
 	lines := []string{pal.bold(truncateWidth(header, width))}
+	if len(snap.Members) == 0 {
+		lines = append(lines, pal.dim("  (none)"))
+		return lines
+	}
 	for _, m := range snap.Members {
 		icon, colorFn := memberIndicator(m, pal)
 		var tags []string
@@ -241,7 +245,14 @@ func buildWorkflow(snap Snapshot, width int, pal palette, showLabels bool) []str
 	}
 	lines := []string{pal.bold(truncateWidth(title, width))}
 	if len(snap.Workflow) == 0 {
-		lines = append(lines, pal.dim("  (none)"))
+		if snap.TeamSource == "blank" {
+			lines = append(lines, pal.dim(truncateWidth("  (no team.md yet)", width)))
+			if showLabels {
+				lines = append(lines, pal.dim(truncateWidth("  ask @lead to create", width)))
+			}
+		} else {
+			lines = append(lines, pal.dim("  (none)"))
+		}
 		return lines
 	}
 	for _, edge := range snap.Workflow {
@@ -310,7 +321,7 @@ func buildFooter(snap Snapshot, width int, pal palette) string {
 	if src == "error" {
 		src = "! team.md err"
 	} else if src == "" {
-		src = "default"
+		src = "blank"
 	}
 	ts := snap.UpdatedAt.Format("15:04:05")
 	gap := width - displayWidth(src) - displayWidth(ts)

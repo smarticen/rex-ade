@@ -25,7 +25,6 @@ type Paths struct {
 	InboxDir     string
 	DeliveredDir string
 	HarnessesCfg string
-	DefaultTeam  string
 	SkillFile    string
 	ProjectsFile string
 }
@@ -68,7 +67,6 @@ func NewPaths(cfgRoot, stateRoot string) Paths {
 		InboxDir:     filepath.Join(stateRoot, "inbox"),
 		DeliveredDir: filepath.Join(stateRoot, "delivered"),
 		HarnessesCfg: filepath.Join(cfgRoot, "harnesses.toml"),
-		DefaultTeam:  filepath.Join(cfgRoot, "default-team.md"),
 		SkillFile:    filepath.Join(cfgRoot, "SKILL.md"),
 		ProjectsFile: filepath.Join(cfgRoot, "projects.json"),
 	}
@@ -173,9 +171,9 @@ func ProjectKey(projectRoot string) string {
 	return base + "-" + hex.EncodeToString(sum[:])[:6]
 }
 
-// TeamFilePath returns the local managed team.md path for a project root.
-func (p Paths) TeamFilePath(projectRoot string) string {
-	return filepath.Join(p.TeamsDir, ProjectKey(projectRoot)+".md")
+// TaskTeamFilePath returns the isolated local team.md path for a single task tab.
+func (p Paths) TaskTeamFilePath(projectKey, taskID string) string {
+	return filepath.Join(p.TeamsDir, projectKey+"--"+SanitizeSlug(taskID)+".md")
 }
 
 // SessionLabel returns the Rex session label for a project root.
@@ -189,7 +187,6 @@ type ProjectRecord struct {
 	Root         string   `json:"root"`
 	Repos        []string `json:"repos,omitempty"`
 	SessionLabel string   `json:"session_label"`
-	TeamFile     string   `json:"team_file"`
 }
 
 // RegisterProject persists the project-key <-> root (+ multi-repo list) mapping in projects.json.
@@ -215,7 +212,6 @@ func (p Paths) RegisterProject(projectRoot string) (ProjectRecord, error) {
 		Root:         projectRoot,
 		Repos:        DiscoverRepos(projectRoot),
 		SessionLabel: SessionLabel(projectRoot),
-		TeamFile:     p.TeamFilePath(projectRoot),
 	}
 	if previous, ok := records[rec.Key]; ok && previous.Root != rec.Root {
 		return ProjectRecord{}, fmt.Errorf("project key collision")

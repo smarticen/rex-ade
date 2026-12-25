@@ -93,7 +93,8 @@ workflow:
   - "reviewer -> architect: verdict"
 ---
 `
-	if err := os.WriteFile(rec.TeamFile, []byte(teamDoc), 0o644); err != nil {
+	teamFile := paths.TaskTeamFilePath(rec.Key, "checkout-v2")
+	if err := os.WriteFile(teamFile, []byte(teamDoc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -142,7 +143,7 @@ workflow:
 		Root:      ws,
 		SessionID: ses.ID,
 		WindowID:  win.ID,
-		TeamFile:  rec.TeamFile,
+		TeamFile:  teamFile,
 		Now:       func() time.Time { return now },
 		GitBranch: func(dir string) string {
 			if strings.HasSuffix(dir, "backend") {
@@ -192,8 +193,8 @@ func TestCollectLeadOnlyAndDynamicMember(t *testing.T) {
 	mc := rex.NewMockClient()
 	ses, _ := mc.CreateSession("proj:solo", repo)
 	win, leadBlk, _ := mc.CreateWindow(ses.ID, "tab-1", repo, nil, nil)
-	_ = mc.SetBlockLabel(leadBlk.ID, "@architect")
-	leadBlk.Label = "@architect"
+	_ = mc.SetBlockLabel(leadBlk.ID, "@lead")
+	leadBlk.Label = "@lead"
 	leadBlk.ProgramStatus = rex.StatusIdle
 	mc.Blocks[leadBlk.ID] = leadBlk
 
@@ -205,7 +206,7 @@ func TestCollectLeadOnlyAndDynamicMember(t *testing.T) {
 	store.Agents[leadBlk.ID] = &state.Agent{
 		Project: "solo", Root: repo, Task: "tab-1",
 		Session: ses.ID, Window: win.ID, Block: leadBlk.ID,
-		Alias: "@architect", Lead: true, Lifecycle: "teammate", Harness: "codex", Phase: "ready", Updated: now,
+		Alias: "@lead", Lead: true, Lifecycle: "teammate", Harness: "codex", Phase: "ready", Updated: now,
 	}
 	if err := store.Save(); err != nil {
 		store.Close()
@@ -213,7 +214,7 @@ func TestCollectLeadOnlyAndDynamicMember(t *testing.T) {
 	}
 	store.Close()
 
-	// Only @architect is active with no team.md (default fallback has coder/reviewer).
+	// Blank group chat tab: only @lead is active with no team.md yet.
 	snap := Collect(CollectOptions{
 		Paths:     paths,
 		Registry:  reg,
@@ -224,18 +225,18 @@ func TestCollectLeadOnlyAndDynamicMember(t *testing.T) {
 		Now:       func() time.Time { return now },
 		GitBranch: func(string) string { return "main" },
 	})
-	if snap.ActiveCount != 1 || snap.TotalCount != 1 || len(snap.Members) != 1 || snap.Members[0].Alias != "@architect" {
-		t.Fatalf("expected only @architect active, got %+v", snap.Members)
+	if snap.TeamSource != "blank" || snap.ActiveCount != 1 || snap.TotalCount != 1 || len(snap.Members) != 1 || snap.Members[0].Alias != "@lead" {
+		t.Fatalf("expected blank tab with only @lead active, got %+v", snap)
 	}
-	if len(snap.Workflow) != 1 || snap.Workflow[0].From != "user" || snap.Workflow[0].To != "architect" || !snap.Workflow[0].Active {
-		t.Fatalf("expected only user->architect edge, got %+v", snap.Workflow)
+	if len(snap.Workflow) != 0 {
+		t.Fatalf("expected no workflow edges on blank tab without team.md, got %+v", snap.Workflow)
 	}
 	rendered := Render(snap, RenderOptions{Width: 26, Height: 24, Color: false})
-	if !strings.Contains(rendered, "MEMBERS (1)") {
-		t.Fatalf("expected MEMBERS (1) header, got:\n%s", rendered)
+	if !strings.Contains(rendered, "MEMBERS (1)") || !strings.Contains(rendered, "(no team.md yet)") {
+		t.Fatalf("expected MEMBERS (1) and (no team.md yet), got:\n%s", rendered)
 	}
 
-	// Dynamically spawned custom member not listed in workflow gets a synthesized edge.
+	// Dynamically spawned custom member gets a synthesized edge from @lead.
 	testerBlk, _ := mc.SplitBlock(rex.SplitRequest{SessionID: ses.ID, WindowID: win.ID, Label: "@tester"})
 	store, err = state.Open(paths.StateDir)
 	if err != nil {
@@ -267,16 +268,16 @@ func TestCollectLeadOnlyAndDynamicMember(t *testing.T) {
 	}
 	foundEdge := false
 	for _, e := range snap2.Workflow {
-		if e.From == "architect" && e.To == "tester" && e.Active {
+		if e.From == "lead" && e.To == "tester" && e.Active {
 			foundEdge = true
 		}
 	}
 	if !foundEdge {
-		t.Fatalf("expected synthesized architect->tester edge, got %+v", snap2.Workflow)
+		t.Fatalf("expected synthesized lead->tester edge, got %+v", snap2.Workflow)
 	}
 }
 
-func TestCollectDefaultAndMalformedTeam(t *testing.T) {
+func TestCollectBlankAndMalformedTeam(t *testing.T) {
 	tmp := t.TempDir()
 	paths := config.NewPaths(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "state"))
 	repo := filepath.Join(tmp, "single-repo")
@@ -291,23 +292,31 @@ func TestCollectDefaultAndMalformedTeam(t *testing.T) {
 		Root:      repo,
 		GitBranch: func(string) string { return "main" },
 	})
-	if snap.TeamSource != "default" || len(snap.Repos) != 1 || snap.Repos[0].Branch != "main" || len(snap.Members) != 1 || snap.Members[0].Alias != "@architect" {
-		t.Fatalf("unexpected default snapshot: %+v", snap)
+	if snap.TeamSource != "blank" || len(snap.Repos) != 1 || snap.Repos[0].Branch != "main" || len(snap.Members) != 0 || snap.ActiveCount != 0 || snap.TotalCount != 0 {
+		t.Fatalf("unexpected blank snapshot: %+v", snap)
+	}
+	rendered := Render(snap, RenderOptions{Width: 28, Height: 20, Color: false})
+	if !strings.Contains(rendered, "(none)") || !strings.Contains(rendered, "(no team.md yet)") || !strings.Contains(rendered, "blank") {
+		t.Fatalf("unexpected blank render:\n%s", rendered)
 	}
 
 	rec, _ := paths.RegisterProject(repo)
-	if err := os.WriteFile(rec.TeamFile, []byte("not yaml frontmatter"), 0o644); err != nil {
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	badFile := paths.TaskTeamFilePath(rec.Key, "bad-task")
+	if err := os.WriteFile(badFile, []byte("not yaml frontmatter"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	errSnap := Collect(CollectOptions{
 		Paths:     paths,
 		Registry:  reg,
 		Root:      repo,
-		TeamFile:  rec.TeamFile,
+		TeamFile:  badFile,
 		GitBranch: func(string) string { return "main" },
 	})
-	if errSnap.TeamSource != "error" || errSnap.TeamError == "" || len(errSnap.Members) == 0 {
-		t.Fatalf("expected graceful fallback on malformed team.md, got %+v", errSnap)
+	if errSnap.TeamSource != "error" || errSnap.TeamError == "" || len(errSnap.Members) != 0 {
+		t.Fatalf("expected error snapshot with no fabricated default members, got %+v", errSnap)
 	}
 }
 
@@ -365,11 +374,12 @@ func TestRunOnceJSONAndLiveWatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	teamFile := paths.TaskTeamFilePath(rec.Key, "live-watch")
 	reg, _ := config.LoadHarnessRegistry("", mockLookPath("codex"))
 
 	var jsonBuf bytes.Buffer
 	if err := Run(context.Background(), RunOptions{
-		Collect: CollectOptions{Paths: paths, Registry: reg, Root: repo, TeamFile: rec.TeamFile, GitBranch: func(string) string { return "main" }},
+		Collect: CollectOptions{Paths: paths, Registry: reg, Root: repo, TeamFile: teamFile, GitBranch: func(string) string { return "main" }},
 		Out:     &jsonBuf,
 		Once:    true,
 		JSON:    true,
@@ -380,8 +390,8 @@ func TestRunOnceJSONAndLiveWatch(t *testing.T) {
 	if err := json.Unmarshal(jsonBuf.Bytes(), &parsed); err != nil {
 		t.Fatalf("invalid JSON output: %v\n%s", err, jsonBuf.String())
 	}
-	if parsed.ProjectName != "demo" {
-		t.Fatalf("unexpected project name: %+v", parsed)
+	if parsed.ProjectName != "demo" || parsed.TeamSource != "blank" {
+		t.Fatalf("unexpected blank JSON snapshot: %+v", parsed)
 	}
 
 	out := &syncBuffer{}
@@ -390,7 +400,7 @@ func TestRunOnceJSONAndLiveWatch(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, RunOptions{
-			Collect:  CollectOptions{Paths: paths, Registry: reg, Root: repo, TeamFile: rec.TeamFile, GitBranch: func(string) string { return "main" }},
+			Collect:  CollectOptions{Paths: paths, Registry: reg, Root: repo, TeamFile: teamFile, GitBranch: func(string) string { return "main" }},
 			Out:      out,
 			Width:    34,
 			Height:   28,
@@ -413,7 +423,7 @@ workflow:
   - "user -> captain: ship it"
 ---
 `
-	if err := os.WriteFile(rec.TeamFile, []byte(teamDoc), 0o644); err != nil {
+	if err := os.WriteFile(teamFile, []byte(teamDoc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

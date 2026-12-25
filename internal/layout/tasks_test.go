@@ -15,7 +15,7 @@ import (
 	"github.com/smarticen/rex-ade/internal/state"
 )
 
-func setupMixedTeam(t *testing.T) (string, config.Paths, *splitRecorder, *Scheduler, *mailbox.Manager) {
+func setupMixedTeam(t *testing.T) (string, config.Paths, *splitRecorder, *Scheduler, *mailbox.Manager, string) {
 	t.Helper()
 	root := t.TempDir()
 	paths := config.NewPaths(filepath.Join(root, "cfg"), filepath.Join(root, "state"))
@@ -25,6 +25,10 @@ func setupMixedTeam(t *testing.T) (string, config.Paths, *splitRecorder, *Schedu
 	}
 	rec, err := paths.RegisterProject(root)
 	if err != nil {
+		t.Fatal(err)
+	}
+	teamFile := paths.TaskTeamFilePath(rec.Key, "mixed-team")
+	if err := os.MkdirAll(filepath.Dir(teamFile), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	teamDoc := `---
@@ -59,13 +63,13 @@ members:
     role: Reviewer
 ---
 `
-	if err := os.WriteFile(rec.TeamFile, []byte(teamDoc), 0o644); err != nil {
+	if err := os.WriteFile(teamFile, []byte(teamDoc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	client := &splitRecorder{MockClient: rex.NewMockClient()}
 	sched := &Scheduler{Client: client, Paths: paths, Registry: reg}
 	mb := &mailbox.Manager{Client: client, Paths: paths}
-	return root, paths, client, sched, mb
+	return root, paths, client, sched, mb, teamFile
 }
 
 func writeFakeCodexRollout(t *testing.T, codexHome, sessionID, token string) string {
@@ -98,7 +102,7 @@ func writeFakeClaudeTranscript(t *testing.T, claudeHome, sessionID string) {
 }
 
 func TestResumeInPlaceWithSessionCorrelationAndChatHistory(t *testing.T) {
-	root, paths, client, sched, mb := setupMixedTeam(t)
+	root, paths, client, sched, mb, teamFile := setupMixedTeam(t)
 	codexHome := t.TempDir()
 	claudeHome := t.TempDir()
 	sOpts := session.DiscoverOptions{CodexHome: codexHome, ClaudeHome: claudeHome}
@@ -106,7 +110,7 @@ func TestResumeInPlaceWithSessionCorrelationAndChatHistory(t *testing.T) {
 	ses, _ := client.CreateSession("dev", root)
 	_, anchor1, _ := client.CreateWindow(ses.ID, "tab1", root, nil, nil)
 
-	started, err := sched.StartWithOptions(anchor1.ID, root, []string{"@coder", "@reviewer"}, StartOptions{TaskName: "auth-refactor"})
+	started, err := sched.StartWithOptions(anchor1.ID, root, []string{"@coder", "@reviewer"}, StartOptions{TaskName: "auth-refactor", TeamFile: teamFile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,8 +205,8 @@ func TestResumeInPlaceWithSessionCorrelationAndChatHistory(t *testing.T) {
 	if !strings.Contains(leadCmd, "codex resume") || !strings.Contains(leadCmd, codexLeadID) {
 		t.Fatalf("unexpected resumed lead command: %s", leadCmd)
 	}
-	if len(newReqs[1].Command) < 2 || newReqs[1].Command[1] != "board" {
-		t.Fatalf("expected workflow board split, got %+v", newReqs[1])
+	if len(newReqs[1].Command) < 2 || newReqs[1].Command[1] != "board" || !strings.Contains(strings.Join(newReqs[1].Command, " "), "--team-file "+teamFile) {
+		t.Fatalf("expected workflow board split with --team-file, got %+v", newReqs[1])
 	}
 	coderCmd := strings.Join(newReqs[2].Command, " ")
 	if !strings.Contains(coderCmd, "claude --resume "+claudeID) {
@@ -236,12 +240,12 @@ func TestResumeInPlaceWithSessionCorrelationAndChatHistory(t *testing.T) {
 }
 
 func TestResumeIndividualPaneCloseAndBoardClose(t *testing.T) {
-	root, _, client, sched, _ := setupMixedTeam(t)
+	root, _, client, sched, _, teamFile := setupMixedTeam(t)
 	sOpts := session.DiscoverOptions{CodexHome: t.TempDir(), ClaudeHome: t.TempDir(), SkipVerify: true}
 	ses, _ := client.CreateSession("dev", root)
 	_, anchor1, _ := client.CreateWindow(ses.ID, "tab1", root, nil, nil)
 
-	started, err := sched.StartWithOptions(anchor1.ID, root, []string{"@coder", "@reviewer"}, StartOptions{TaskName: "partial"})
+	started, err := sched.StartWithOptions(anchor1.ID, root, []string{"@coder", "@reviewer"}, StartOptions{TaskName: "partial", TeamFile: teamFile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,12 +297,12 @@ func TestResumeIndividualPaneCloseAndBoardClose(t *testing.T) {
 }
 
 func TestResumeSmartPlacementFocusActiveAndFallback(t *testing.T) {
-	root, _, client, sched, _ := setupMixedTeam(t)
+	root, _, client, sched, _, teamFile := setupMixedTeam(t)
 	sOpts := session.DiscoverOptions{CodexHome: t.TempDir(), ClaudeHome: t.TempDir()} // no transcripts on disk!
 	ses, _ := client.CreateSession("dev", root)
 	_, anchor1, _ := client.CreateWindow(ses.ID, "tab1", root, nil, nil)
 
-	started, err := sched.StartWithOptions(anchor1.ID, root, []string{"@coder"}, StartOptions{TaskName: "alpha"})
+	started, err := sched.StartWithOptions(anchor1.ID, root, []string{"@coder"}, StartOptions{TaskName: "alpha", TeamFile: teamFile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +319,7 @@ func TestResumeSmartPlacementFocusActiveAndFallback(t *testing.T) {
 	// Close alpha, then start another team "beta" in a second tab.
 	_ = client.CloseWindow(anchor1.WindowID)
 	_, anchor2, _ := client.CreateWindow(ses.ID, "tab2", root, nil, nil)
+	_ = client.SetBlockLabel(anchor2.ID, "shell")
 	betaStarted, err := sched.StartWithOptions(anchor2.ID, root, nil, StartOptions{TaskName: "beta"})
 	if err != nil {
 		t.Fatal(err)
@@ -375,4 +380,64 @@ func TestResumeSmartPlacementFocusActiveAndFallback(t *testing.T) {
 		t.Fatalf("expected only beta remaining, got %+v err=%v", tasks, err)
 	}
 	_ = time.Now()
+}
+
+type strictListBlocksClient struct {
+	*splitRecorder
+}
+
+func (c *strictListBlocksClient) ListBlocks(sessionID, windowID string) ([]rex.Block, error) {
+	if windowID != "" {
+		if _, ok := c.Windows[windowID]; !ok {
+			return nil, fmt.Errorf("window %q not found", windowID)
+		}
+	}
+	return c.MockClient.ListBlocks(sessionID, windowID)
+}
+
+func TestReconcileDetectsClosedTabWhenListBlocksErrors(t *testing.T) {
+	root, _, baseClient, _, _, teamFile := setupMixedTeam(t)
+	client := &strictListBlocksClient{splitRecorder: baseClient}
+	paths := config.NewPaths(filepath.Join(root, "cfg"), filepath.Join(root, "state"))
+	reg, err := config.LoadHarnessRegistry("", testLookPath("codex", "claude"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched := &Scheduler{Client: client, Paths: paths, Registry: reg}
+	sOpts := session.DiscoverOptions{CodexHome: t.TempDir(), ClaudeHome: t.TempDir(), SkipVerify: true}
+
+	ses, _ := client.CreateSession("dev", root)
+	_, anchor1, _ := client.CreateWindow(ses.ID, "tab1", root, nil, nil)
+	_, anchor2, _ := client.CreateWindow(ses.ID, "tab2", root, nil, nil)
+
+	if _, err := sched.StartWithOptions(anchor1.ID, root, []string{"@coder"}, StartOptions{TaskName: "tab-one", TeamFile: teamFile}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sched.StartWithOptions(anchor2.ID, root, nil, StartOptions{TaskName: "tab-two", TeamFile: teamFile}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Close only tab-one while the parent session and tab-two stay alive.
+	_ = client.CloseWindow(anchor1.WindowID)
+
+	tasks, rexOK, err := sched.ReconcileTasks(sOpts)
+	if err != nil || !rexOK {
+		t.Fatalf("ReconcileTasks failed: rexOK=%v err=%v", rexOK, err)
+	}
+	byID := map[string]*state.Task{}
+	for _, task := range tasks {
+		byID[task.ID] = task
+	}
+	if byID["tab-one"] == nil || byID["tab-one"].Status != state.TaskStatusClosed || byID["tab-one"].ActivePaneCount() != 2 {
+		t.Fatalf("expected tab-one closed preserving 2 panes, got %+v", byID["tab-one"])
+	}
+	if byID["tab-two"] == nil || byID["tab-two"].Status != state.TaskStatusActive {
+		t.Fatalf("expected tab-two to remain active, got %+v", byID["tab-two"])
+	}
+
+	// Resuming tab-one restores its 2 panes cleanly.
+	res, err := sched.ResumeTask(ResumeOptions{TaskQuery: "tab-one", NewTab: true, SessionOpts: sOpts})
+	if err != nil || len(res.Panes) != 2 {
+		t.Fatalf("expected tab-one resume with 2 panes, got res=%+v err=%v", res, err)
+	}
 }

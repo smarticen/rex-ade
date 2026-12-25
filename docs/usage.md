@@ -18,22 +18,25 @@ curl -fsSL https://raw.githubusercontent.com/smarticen/rex-ade/main/install.sh |
 
 ## 团队与权限
 
-没有团队文件时使用内存中的默认角色，成员与协调者使用同一 CLI。需要指定模型、混合 CLI、子仓库或自定义协作流程时，在目标项目根目录执行以下命令。
+`rex-ade` 不内置默认团队，也不再在项目间共享同一个 `team.md`。每个新任务标签页都会以**空白群聊**启动（仅启动默认主控 `@lead`，优先 `codex`），并绑定独立的 `$REX_ADE_TEAM_FILE`（`~/.config/rex-ade/teams/<project>--<task>.md`）。
+
+需要多人协作时，可以直接告诉 `@lead` 你想要的角色、引擎和协作流程，或让 `@lead` 按内嵌 [SKILL.md](../skill/SKILL.md) 自行编写并校验。也可以在任务标签页内用以下命令查看、编辑、调整或回滚（在标签页外可加 `--file <path>`）：
 
 ```sh
-rex-ade team init
 rex-ade team path
 rex-ade team edit
 rex-ade team validate
+rex-ade team member set @reviewer --harness codex --model default --reasoning xhigh --readonly
+rex-ade team member rm @reviewer
 ```
 
-[团队模板](../templates/default-team.md)展示字段结构，包括：
+`team.md` 的 YAML frontmatter 常用字段：
 
-- `layout.board`: 设为 `false` 可默认关闭 `rex-ade start` 打开的最左侧流程窗格（默认为 `true`）。
+- `layout.board`: 设为 `false` 可在使用 `--team` 启动时关闭最左侧流程窗格（默认为 `true`）。
 - `layout.board_ratio`: 最左侧流程侧边栏宽度百分比，范围 `10..45`，默认 `16`。
-- `workflow`: 标准化协作流向列表。支持箭头写法（`"architect -> coder: assign & scope"`、`"coder <-> reviewer: discuss & review"`，兼容 `→`/`↔` 与 `|` 分隔说明）和结构化写法（`from`、`to`、`label`/`via`/`note`、`bidirectional`/`mode`）。`rex-ade team validate` 会检查端点是否存在、禁止自环与对 `all` 使用双向箭头。
+- `workflow`: 标准化协作流向列表。支持箭头写法（`"lead -> api_dev: assign & scope"`、`"api_dev <-> reviewer: discuss & review"`，兼容 `→`/`↔` 与 `|` 分隔说明）和结构化写法（`from`、`to`、`label`/`via`/`note`、`bidirectional`/`mode`）。`rex-ade team validate` 会检查端点是否存在、禁止自环与对 `all` 使用双向箭头。
 
-把模型改为账号可用的名称。需要自定义启动参数时，参考 [harnesses.toml](../templates/harnesses.toml)。
+`model` 可填账号可用的模型名，或填 `default` 使用各 CLI 自身的默认模型。需要自定义启动参数时，参考 [harnesses.toml](../templates/harnesses.toml)。
 
 | 权限 | 启动行为 |
 | --- | --- |
@@ -47,20 +50,21 @@ rex-ade team validate
 
 ## 日常使用
 
-新标签页中运行 `rex-ade start`，会先将协调者拆到原终端左侧，再在协调者左侧打开窄宽度 `workflow` 侧边栏（默认 `16%`，运行 `rex-ade board`，仅显示当前标签页已启动成员与相关协作流，首次启动默认只有协调者），并自动关闭原启动终端让协调者占据主工作区。后续由协调者拉起的成员会在协调者右侧展开，形成 `[ workflow | @architect（居中主区） | 成员列 ]`，并通过 `session.resize_pane` 维持侧边栏和主区比例。`rex-ade start @coder` 会同时打开指定队友；`--board-ratio 18` 可调整左侧宽度，`--keep-shell` 可在最右侧保留原终端，`--no-board` 可跳过打开流程侧边栏。以下命令供 Agent 或排障使用。
+新标签页中运行 `rex-ade start`，会先将默认主控 `@lead` 拆到原终端左侧，再在主控左侧打开窄宽度 `workflow` 侧边栏（默认 `16%`，运行 `rex-ade board`，初始显示 `@lead` 和 `(no team.md yet)`），并自动关闭原启动终端让主控占据主工作区。后续由 `@lead` 编写 `team.md` 并拉起的成员会在 `@lead` 右侧展开，形成 `[ workflow | @lead（居中主区） | 成员列 ]`，并通过 `session.resize_pane` 维持侧边栏和主区比例。如需复用某个现成团队配置并预启动成员，可传 `rex-ade start --team /path/to/team.md @role`；`--board-ratio 18` 可调整左侧宽度，`--keep-shell` 可在最右侧保留原终端，`--no-board` 可跳过打开流程侧边栏。以下命令供 Agent 或排障使用。
 
 | 命令 | 用途 |
 | --- | --- |
-| `rex-ade start --name auth-fix` | 为当前标签页任务指定可读名称 |
-| `rex-ade resume [task]` | 恢复已关闭任务的原布局与 Agent 会话（支持 `--here`、`--new-tab`、`--last`、`--all`、`--fresh`、`--all-panes`、`--no-board`、`--keep-shell`） |
-| `rex-ade tasks [--all] [--status active|closed|archived] [--json]` | 查看任务列表及关联会话数 |
-| `rex-ade task show <task>` | 查看任务布局快照与绑定的 Agent Session ID |
+| `rex-ade start --name auth-fix` | 为当前空白标签页任务指定可读名称 |
+| `rex-ade start --team FILE [@role]` | 显式加载指定 `team.md` 并可选预启动成员 |
+| `rex-ade resume [task]` | 打开现代交互式任务选择器或按名称恢复原布局与 Agent 会话（支持方向键、鼠标点击/双击/滚轮、`/` 搜索、右栏预览及 `r`/`a`/`d` 重命名/归档/删除；也支持 `--here`、`--new-tab`、`--last`、`--all`、`--fresh`、`--all-panes`、`--no-board`、`--keep-shell`） |
+| `rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json]` | 查看任务列表及关联会话数（默认显示全部项目未归档任务） |
+| `rex-ade task show <task>` | 查看任务布局快照、`team_file` 与绑定的 Agent Session ID |
 | `rex-ade task rename/archive/delete <task>` | 重命名、归档或删除任务记录 |
-| `rex-ade board [--once] [--json]` | 打开或导出当前标签页的仓库、成员与协作流程面板 |
+| `rex-ade board [--team-file FILE] [--once] [--json]` | 打开或导出当前标签页的仓库、成员与协作流程面板 |
 | `rex-ade setup` | 重新部署内嵌的 Skill、状态钩子与 Rex Lua 插件 |
 | `rex-ade status --json` | 查看注册成员与实时程序状态 |
-| `rex-ade spawn @coder` | 邀请或复用当前页成员 |
-| `rex-ade send @coder "请核对接口" [--steer\|--queue]` | 发送单行私聊（默认在支持引擎的 `working` 状态直接 steer 纠偏，`blocked` 自动排队） |
+| `rex-ade spawn @role` | 从当前任务 `team.md` 邀请或复用成员 |
+| `rex-ade send @role "请核对接口" [--steer\|--queue]` | 发送单行私聊（默认在支持引擎的 `working` 状态直接 steer 纠偏，`blocked` 自动排队） |
 | `rex-ade say "接口已冻结" [--steer\|--queue]` | 向其他在线成员广播 |
 | `rex-ade chat` | 查看当前页群消息和自己的私聊 |
 | `rex-ade inbox` / `rex-ade history` | 查看本地待处理消息和交付记录 |
