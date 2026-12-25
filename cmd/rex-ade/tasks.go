@@ -28,6 +28,7 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 	allPanes := fs.Bool("all-panes", false, "also restore panes that were closed individually before tab close")
 	noBoard := fs.Bool("no-board", false, "skip opening the leftmost workflow board pane")
 	keepShell := fs.Bool("keep-shell", false, "keep the original launcher shell pane on the right when restoring in-place")
+	table := fs.Bool("table", false, "use the inline task picker instead of opening the floating manager")
 	parseFlags(fs, args)
 
 	if err := ensureRuntimeAssets(paths); err != nil {
@@ -39,7 +40,17 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 		taskQuery = fs.Arg(0)
 	}
 	if fs.NArg() > 1 {
-		fatal(fmt.Errorf("usage: rex-ade resume [task] [--here|--new-tab] [--last] [--all] [--fresh] [--all-panes] [--no-board] [--keep-shell]"))
+		fatal(fmt.Errorf("usage: rex-ade resume [task] [--here|--new-tab] [--last] [--all] [--fresh] [--all-panes] [--no-board] [--keep-shell] [--table]"))
+	}
+
+	if taskQuery == "" && !*last && !*here && !*newTab && !*fresh && !*allPanes && !*noBoard && !*keepShell && !*table {
+		scope := "closed"
+		if *all {
+			scope = "all"
+		}
+		if maybeOpenManager(sched, manageOptions{Tab: "tasks", Scope: scope}) {
+			return
+		}
 	}
 
 	if taskQuery == "" {
@@ -162,13 +173,21 @@ func cmdTaskList(sched *layout.Scheduler, args []string) {
 	all := fs.Bool("all", false, "include archived tasks (and all projects)")
 	statusFilter := fs.String("status", "", "filter by status (active|closed|archived)")
 	asJSON := fs.Bool("json", false, "output as JSON")
+	table := fs.Bool("table", false, "print the table instead of opening the floating manager")
 	parseFlags(fs, args)
 
 	if fs.NArg() > 0 {
 		if fs.NArg() == 1 && (fs.Arg(0) == "list" || fs.Arg(0) == "ls") {
 			// Accept `rex-ade tasks list` / `rex-ade tasks ls` cleanly.
 		} else {
-			fatal(fmt.Errorf("usage: rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json]"))
+			fatal(fmt.Errorf("usage: rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json] [--table]"))
+		}
+	}
+
+	if !*asJSON && !*table {
+		scope, ok := managerScopeForTaskList(*statusFilter, *here, *all)
+		if ok && maybeOpenManager(sched, manageOptions{Tab: "tasks", Scope: scope}) {
+			return
 		}
 	}
 
@@ -234,6 +253,27 @@ func filterTaskList(tasks []*state.Task, projectRoot string, here, all bool, sta
 		filtered = append(filtered, t)
 	}
 	return filtered
+}
+
+// managerScopeForTaskList maps task-list filters onto a manager scope only when
+// the mapping is lossless; callers fall back to the table otherwise.
+func managerScopeForTaskList(statusFilter string, here, all bool) (string, bool) {
+	status := strings.ToLower(strings.TrimSpace(statusFilter))
+	hereOnly := here && !all
+	switch status {
+	case "":
+		if hereOnly {
+			return "here", true
+		}
+		return "all", true
+	case "active", "closed":
+		if hereOnly {
+			return "", false
+		}
+		return status, true
+	default:
+		return "", false
+	}
 }
 
 func cmdTaskShow(sched *layout.Scheduler, args []string) {

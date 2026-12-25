@@ -204,13 +204,12 @@ func (p Paths) RegisterProject(projectRoot string) (ProjectRecord, error) {
 		return ProjectRecord{}, err
 	}
 	defer registry.Close()
-	records := map[string]ProjectRecord{}
-	if data, err := os.ReadFile(p.ProjectsFile); err == nil {
-		if err = json.Unmarshal(data, &records); err != nil || records == nil {
-			return ProjectRecord{}, fmt.Errorf("invalid projects file")
-		}
-	} else if !os.IsNotExist(err) {
+	records, err := p.readProjects()
+	if err != nil {
 		return ProjectRecord{}, err
+	}
+	if records == nil {
+		records = map[string]ProjectRecord{}
 	}
 	rec := ProjectRecord{
 		Key:          ProjectKey(projectRoot),
@@ -226,4 +225,64 @@ func (p Paths) RegisterProject(projectRoot string) (ProjectRecord, error) {
 		return ProjectRecord{}, err
 	}
 	return rec, nil
+}
+
+// readProjects loads projects.json, returning (nil, nil) when the file does not exist.
+func (p Paths) readProjects() (map[string]ProjectRecord, error) {
+	records := map[string]ProjectRecord{}
+	data, err := os.ReadFile(p.ProjectsFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &records); err != nil {
+		return nil, fmt.Errorf("invalid projects file: %w", err)
+	}
+	if records == nil {
+		return nil, fmt.Errorf("invalid projects file")
+	}
+	return records, nil
+}
+
+// ListProjects returns all registered project records sorted by root path.
+func (p Paths) ListProjects() ([]ProjectRecord, error) {
+	records, err := p.readProjects()
+	if err != nil {
+		return nil, err
+	}
+	projects := make([]ProjectRecord, 0, len(records))
+	for _, record := range records {
+		projects = append(projects, record)
+	}
+	sort.Slice(projects, func(i, j int) bool { return projects[i].Root < projects[j].Root })
+	return projects, nil
+}
+
+// RemoveProject deletes a project record by key. A missing file or key is a no-op.
+func (p Paths) RemoveProject(key string) error {
+	if _, err := os.Stat(p.ProjectsFile); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	registry, err := state.Open(p.StateDir)
+	if err != nil {
+		return err
+	}
+	defer registry.Close()
+	records, err := p.readProjects()
+	if err != nil {
+		return err
+	}
+	if records == nil {
+		return nil
+	}
+	if _, ok := records[key]; !ok {
+		return nil
+	}
+	delete(records, key)
+	return state.Write(p.ProjectsFile, records)
 }

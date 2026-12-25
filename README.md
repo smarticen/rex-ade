@@ -60,16 +60,41 @@ rex-ade start --no-board                         # Skip opening the leftmost wor
 Closed a tab by accident and want to pick up where you left off?
 
 ```sh
-rex-ade resume                      # Interactive task picker (arrows/click/scroll, search, preview, rename/archive/delete)
+rex-ade manage                      # Centered floating project & task manager (click/keys: resume, rename, archive, delete, open project)
+rex-ade resume                      # Floating manager on closed tasks (falls back to the in-terminal picker outside Rex)
 rex-ade resume auth-fix             # Restore layout and reattach agent chat sessions by name/ID
-rex-ade tasks                       # List active and closed tasks across projects (--here for current dir, --all to include archived)
+rex-ade tasks                       # Floating manager in interactive Rex terminals; a table with --json or --table
 rex-ade task show auth-fix          # Inspect layout snapshot and bound agent session IDs
 rex-ade task rename auth-fix v2     # Rename a task
 rex-ade task archive auth-fix       # Archive a finished task
 rex-ade task delete auth-fix        # Remove a task record
 ```
 
-When restoring a closed task, `rex-ade resume` restores in-place if run in an empty Rex tab (or opens a new tab in the project session if run from a busy tab or outside Rex; override with `--here` / `--new-tab`), restores only panes that were still alive before tab close (pass `--all-panes` to include previously closed panes), and automatically reattaches native chat sessions for Claude Code (`--session-id`/`--resume`), Codex (`codex resume`), Pi (`--session`), OpenCode (`-s`), and Antigravity (`--resume`). If a pane has no persisted conversation yet, it falls back cleanly to a fresh launch.
+### Shortcuts and the floating manager
+
+The Rex plugin registers these default shortcuts (override any entry, or pass `keybindings = false` to keep Command Palette only):
+
+| Shortcut | Action |
+| --- | --- |
+| `ctrl+a>a` | ADE: Manage Projects & Tasks — centered floating manager |
+| `ctrl+a>l` | ADE: Tasks — floating manager, Tasks tab |
+| `ctrl+a>r` | ADE: Resume Task — floating manager, closed tasks |
+| `ctrl+a>p` | ADE: Open Project — open or focus this project's session |
+| `ctrl+a>e` | ADE: Edit Team — edit `team.md` in a new tab |
+| `ctrl+a>s` | ADE: Status — teammate and program status in a new tab |
+| `ctrl+a>w` | ADE: Team Workflow — live workflow board in a new tab |
+
+```lua
+-- ~/.config/rex/init.lua
+require("plugins.rex-ade").setup({
+  keybindings = { manage = "ctrl+b>a" }, -- override one shortcut
+})
+-- or: require("plugins.rex-ade").setup({ keybindings = false })
+```
+
+`rex-ade manage` opens a centered floating pane in the current Rex window (`session.new_layer`) running the interactive manager. Switch between **Tasks** and **Projects** tabs, search and preview, then click rows or footer buttons (Tasks: `r`/`a`/`d` rename/archive/delete; Projects: `o`/Enter open, `f` forget). Running `rex-ade manage` outside Rex falls back to the same TUI in the current terminal. `rex-ade tasks` and plain `rex-ade resume` reuse the floating manager when run interactively inside a Rex terminal; `rex-ade tasks --json` / `--table` keep the plain table output and `rex-ade resume --table` keeps the inline picker.
+
+Tasks resumed from the floating manager always open in a new tab of the project session. Explicit `rex-ade resume [task]` (or the inline picker via `--table`) restores in-place if run in an empty Rex tab (or opens a new tab in the project session if run from a busy tab or outside Rex; override with `--here` / `--new-tab`), restores only panes that were still alive before tab close (pass `--all-panes` to include previously closed panes), and automatically reattaches native chat sessions for Claude Code (`--session-id`/`--resume`), Codex (`codex resume`), Pi (`--session`), OpenCode (`-s`), and Antigravity (`--resume`). If a pane has no persisted conversation yet, it falls back cleanly to a fresh launch.
 
 Then describe what you want—either a simple request, an explicit team request, or a complex task where `@lead` designs the team itself:
 

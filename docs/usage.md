@@ -61,8 +61,9 @@ rex-ade team member rm @reviewer
 | --- | --- |
 | `rex-ade start [--name auth-fix] [@role]` | 启动任务标签页（默认复用项目级 `team.md`，不存在时以空白群聊启动） |
 | `rex-ade start --team FILE [@role]` | 为当前任务显式加载指定 `team.md` 并可选预启动成员 |
-| `rex-ade resume [task]` | 打开现代交互式任务选择器或按名称恢复原布局与 Agent 会话（支持方向键、鼠标点击/双击/滚轮、`/` 搜索、右栏预览及 `r`/`a`/`d` 重命名/归档/删除；也支持 `--here`、`--new-tab`、`--last`、`--all`、`--fresh`、`--all-panes`、`--no-board`、`--keep-shell`） |
-| `rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json]` | 查看任务列表及关联会话数（默认显示全部项目未归档任务） |
+| `rex-ade manage [--tab tasks\|projects] [--scope all\|active\|closed\|here] [--root DIR]` | 在当前 Rex 窗口正中打开悬浮的项目/任务管理面板（`session.new_layer`）；Rex 外回退为当前终端内的同一 TUI；可点击切换 Tasks/Projects 标签、选中行、双击恢复或打开、点击底部按钮（Tasks 页 `r`/`a`/`d` 重命名/归档/删除，Projects 页 `o`/Enter 打开、`f` 移除项目记录） |
+| `rex-ade resume [task] [--table]` | 交互式浮层任务选择器（已关闭任务；`--table` 使用行内选择器）或按名称恢复原布局与 Agent 会话（支持方向键、鼠标点击/双击/滚轮、`/` 搜索、右栏预览及 `r`/`a`/`d` 重命名/归档/删除；也支持 `--here`、`--new-tab`、`--last`、`--all`、`--fresh`、`--all-panes`、`--no-board`、`--keep-shell`） |
+| `rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json] [--table]` | 交互式 Rex 终端中打开悬浮管理器（默认全部任务）；`--json`/`--table` 或无法无损映射的过滤组合（如 `--status archived`、`--here --status active`）输出任务列表及关联会话数 |
 | `rex-ade task show <task>` | 查看任务布局快照、当前生效的 `team.md`（项目级/会话级）与绑定的 Agent Session ID |
 | `rex-ade task rename/archive/delete <task>` | 重命名、归档或删除任务记录 |
 | `rex-ade board [--team-file FILE] [--once] [--json]` | 打开或导出当前标签页的仓库、成员与生效 `team.md` 协作流程面板 |
@@ -75,6 +76,29 @@ rex-ade team member rm @reviewer
 | `rex-ade inbox` / `rex-ade history` | 查看本地待处理消息和交付记录 |
 
 `layout.max_panes` 限制成员数，不计协调者和最左侧流程窗格。长驻模式交付后保留窗格，结束协作时在 Rex 中手动关闭。手动关闭标签页后可通过 `rex-ade tasks` 查看任务，并运行 `rex-ade resume [task]` 恢复关闭前的布局与历史聊天（支持 Claude Code `--session-id`/`--resume`、Codex 通过 `CODEX_THREAD_ID` 零开销自动绑定，并在未绑定时按需通过 `state_*.sqlite` 索引反查后执行 `codex resume`、Pi `--session`、OpenCode `-s`、Antigravity `--resume`；未产生对话记录时自动降级为新会话启动）。旧版 `delegate` 用于一次性任务。
+
+## 快捷键与悬浮管理面板
+
+`rex-ade setup` 写出的 Rex 插件默认注册以下快捷键（修改 `~/.config/rex/init.lua` 中的 `require("plugins.rex-ade").setup({...})` 可覆盖或关闭）：
+
+| 快捷键 | 动作 |
+| --- | --- |
+| `ctrl+a>a` | ADE: Manage Projects & Tasks（`rex-ade manage`，窗口正中悬浮面板） |
+| `ctrl+a>l` | ADE: Tasks（悬浮面板，任务页） |
+| `ctrl+a>r` | ADE: Resume Task（悬浮面板，已关闭任务） |
+| `ctrl+a>p` | ADE: Open Project（打开或聚焦当前项目 Session） |
+| `ctrl+a>e` | ADE: Edit Team（新标签页编辑 `team.md`） |
+| `ctrl+a>s` | ADE: Status（新标签页查看状态） |
+| `ctrl+a>w` | ADE: Team Workflow（新标签页查看协作流程） |
+
+```lua
+-- 只覆盖一个快捷键
+require("plugins.rex-ade").setup({ keybindings = { manage = "ctrl+b>a" } })
+-- 只保留命令面板（不绑定快捷键）
+require("plugins.rex-ade").setup({ keybindings = false })
+```
+
+管理面板通过 `session.new_layer` 在当前窗口创建 `kind: floating` 的终端块（bounds 居中 `0.08/0.06/0.84/0.88`，标签 `ade-manager`）；再次打开会复用并聚焦已有浮层。面板支持鼠标点击/双击/滚轮：Tasks 页提供 Closed / This Dir / All / Active 过滤、`/` 搜索、右栏预览，以及 Resume / Fresh / Rename / Archive / Delete / Quit 按钮；Projects 页列出已登记项目（名称、根目录、仓库数与任务数、生效 `team.md` 状态），可 Open 或 Forget（从 `projects.json` 移除）。从浮层恢复任务一律在新标签页中恢复，不会破坏浮层所在窗口的布局。
 
 ## 工作目录与恢复
 
