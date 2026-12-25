@@ -322,6 +322,8 @@ func buildFooter(snap Snapshot, width int, pal palette) string {
 		src = "! team.md err"
 	} else if src == "" {
 		src = "blank"
+	} else if src == "team.md" && snap.TeamScope != "" {
+		src = "team.md (" + snap.TeamScope + ")"
 	}
 	ts := snap.UpdatedAt.Format("15:04:05")
 	gap := width - displayWidth(src) - displayWidth(ts)

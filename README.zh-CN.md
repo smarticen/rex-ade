@@ -2,7 +2,7 @@
 
 [English](README.md) · [使用指南](docs/usage.md) · [架构](docs/architecture.md) · [参与贡献](CONTRIBUTING.md) · [安全说明](SECURITY.md) · [MIT](LICENSE)
 
-在一个 [Rex](https://www.superlogical.com/rex/docs) 标签页里，让多个本地编程 Agent 像群聊成员一样协作。没有默认团队——每个新开启的任务标签页都是一个**空白群聊**，只启动默认主控 Agent（`@lead`，优先使用 `codex`），并附带动态 [Skill](skill/SKILL.md)。主控可以直接处理简单任务，也可以在复杂任务中自行设计团队，或按你的要求为当前任务编写独立的 `team.md` 并拉起成员协作。
+在一个 [Rex](https://www.superlogical.com/rex/docs) 标签页里，让多个本地编程 Agent 像群聊成员一样协作。团队配置采用**项目级默认 + 会话级覆盖**两层管理：为项目打开新任务标签页时默认直接复用项目级 `team.md`；尚未创建时则以空白群聊启动默认主控（`@lead`，优先 `codex`），并附带内嵌 [Skill](skill/SKILL.md)。只有在你明确要求为当前任务另建团队时，才创建当前标签页独立的会话级 `team.md`。
 
 > [!WARNING]
 > 默认主控请求全权限。Codex 会跳过审批并关闭沙箱，Claude Code 和 Antigravity 会跳过权限确认。审查角色也可能写入文件。请只在可信项目中使用，或在启动前[配置受限权限](docs/usage.md)。
@@ -42,14 +42,15 @@ rex-ade start
 
 标签页会自动形成清晰的三栏布局：
 
-- **最左侧窄侧边栏（`workflow`）**：实时运行 `rex-ade board`（默认宽度占比 `16%`），展示项目仓库与分支、**当前标签页已启动的活跃成员**（新开空白标签页仅显示 `@lead` 和 `(no team.md yet)`）。一旦 `@lead` 编写并校验当前任务的 `team.md`，流程与成员会实时刷新。
-- **中间主工作区（`@lead`）**：默认启动主控 Agent（优先 `codex`），内嵌动态团队编排 Skill。原启动终端会在成功启动后自动关闭（传入 `--keep-shell` 可将其保留在最右侧）。
-- **右侧成员列**：由 `@lead` 拉起的队友在 `@lead` 右侧展开，形成 `[ workflow 侧边栏 | @lead（居中主区） | 成员列 ]`，同时保持左侧栏窄宽度。
+- **最左侧窄侧边栏（`workflow`）**：实时运行 `rex-ade board`（默认宽度占比 `16%`），展示项目仓库与分支、**当前标签页已启动的活跃成员**及协作流程。若项目级 `team.md` 已存在则立即展示其团队流程；否则显示 `@lead` 与 `(no team.md yet)`，并在编写后自动刷新（若存在会话级覆盖则优先展示会话级）。
+- **中间主工作区（主控）**：项目级 `team.md` 存在时按其中配置的 `lead` 启动，否则启动默认主控 `@lead`（优先 `codex`），内嵌团队编排 Skill。原启动终端会在成功启动后自动关闭（传入 `--keep-shell` 可将其保留在最右侧）。
+- **右侧成员列**：由主控拉起的队友在主控右侧展开，形成 `[ workflow 侧边栏 | 主控（居中主区） | 成员列 ]`，同时保持左侧栏窄宽度。
 
 常用可选参数：
 
 ```sh
-rex-ade start --team /path/to/team.md @api_dev   # 显式传入团队文件并预启动成员
+rex-ade start @api_dev                           # 直接复用项目级 team.md 并预启动成员
+rex-ade start --team /path/to/team.md @api_dev   # 为当前任务显式指定团队文件并预启动成员
 rex-ade start --name auth-fix                    # 为当前任务命名，便于后续管理与恢复
 rex-ade start --board-ratio 18                   # 调整最左侧流程侧边栏宽度占比（10..45%，默认 16）
 rex-ade start --keep-shell                       # 在最右侧保留原启动终端窗格
@@ -76,13 +77,16 @@ rex-ade task delete auth-fix        # 删除任务记录
 
 下一轮可以在同一标签页继续追加需求，复用原团队上下文。
 
-## 按任务动态编写 `team.md`
+## 项目级与会话级分层 `team.md`
 
-项目不再有默认团队或全局共享的 `team.md`。每个任务标签页拥有独立的 `$REX_ADE_TEAM_FILE`（`~/.config/rex-ade/teams/<project>--<task>.md`），只在需要多人协作时由 `@lead` 按需编写，不会污染其他标签页：
+所有 `team.md` 均保存在项目 Git 仓库之外的 `~/.config/rex-ade/teams/`，分两层管理：
 
-- 使用 `rex-ade team path`、`rex-ade team edit`、`rex-ade team validate`、`rex-ade team member set|rm`、`rex-ade team history` 和 `rex-ade team undo` 查看、修改、校验或回滚当前标签页的团队文件（在标签页外可加 `--file <path>`）。
+- **项目级（默认）**：`~/.config/rex-ade/teams/<project>.md`（`$REX_ADE_PROJECT_TEAM_FILE`），为项目新建任务标签页时默认直接复用。
+- **会话/任务级（按需覆盖）**：`~/.config/rex-ade/teams/<project>--<task>.md`（`$REX_ADE_TASK_TEAM_FILE`），仅在明确要求为当前任务单建团队时创建（通过 `--scope session` 或 `--team FILE`）。
+- **解析与修改优先级**：当前任务存在会话级 `team.md` 时优先读取和修改会话级；否则使用项目级；两者都不存在时默认操作项目级（除非显式指定 `--scope session`）。
+- 使用 `rex-ade team path`、`rex-ade team edit`、`rex-ade team validate`、`rex-ade team member set|rm`、`rex-ade team history` 和 `rex-ade team undo` 查看、修改、校验或回滚（可用 `--scope project|session` 或 `--file <path>` 显式指定目标）。
 
-`@lead` 按任务编写的 `team.md` 示例：
+`team.md` 示例：
 
 ```yaml
 ---
@@ -91,7 +95,7 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
-  board_ratio: 16          # 通过 --team 启动时，设为 board: false 可关闭流程窗格
+  board_ratio: 16          # 已有 team.md（项目级或会话级）生效时，设为 board: false 可关闭流程窗格
 lead: lead
 members:
   lead:

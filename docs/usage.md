@@ -18,22 +18,27 @@ curl -fsSL https://raw.githubusercontent.com/smarticen/rex-ade/main/install.sh |
 
 ## 团队与权限
 
-`rex-ade` 不内置默认团队，也不再在项目间共享同一个 `team.md`。每个新任务标签页都会以**空白群聊**启动（仅启动默认主控 `@lead`，优先 `codex`），并绑定独立的 `$REX_ADE_TEAM_FILE`（`~/.config/rex-ade/teams/<project>--<task>.md`）。
+`rex-ade` 不内置固定默认团队，但支持**项目级默认 + 会话/任务级覆盖**两层 `team.md`（均存放在 `~/.config/rex-ade/teams/`，不污染代码仓库）：
 
-需要多人协作时，可以直接告诉 `@lead` 你想要的角色、引擎和协作流程，或让 `@lead` 按内嵌 [SKILL.md](../skill/SKILL.md) 自行编写并校验。也可以在任务标签页内用以下命令查看、编辑、调整或回滚（在标签页外可加 `--file <path>`）：
+- **项目级（默认）**：`~/.config/rex-ade/teams/<project>.md`（`$REX_ADE_PROJECT_TEAM_FILE`）。只要存在，为该项目打开的新任务标签页默认直接加载并复用，可直接 `rex-ade start @role` 预启动成员；尚未创建时则以空白群聊启动默认主控 `@lead`（优先 `codex`）。
+- **会话/任务级（按需覆盖）**：`~/.config/rex-ade/teams/<project>--<task>.md`（`$REX_ADE_TASK_TEAM_FILE`）。仅当用户明确要求为当前任务单独组建团队（或通过 `--team FILE` / `--scope session`）时创建。
+- **统一优先级**：读取、拉起成员、workflow 面板与 `rex-ade team ...` 修改均遵循「会话级存在则优先会话级，否则项目级；都不存在时默认操作项目级（除非显式指定 `--scope session`）」。
+
+可以直接告诉主控修改团队，也可以用以下命令查看、编辑、调整或回滚（默认按优先级解析，可用 `--scope project|session` 强制指定层级，或用 `--file <path>` 最高优先级覆盖）：
 
 ```sh
-rex-ade team path
-rex-ade team edit
-rex-ade team validate
+rex-ade team path [--scope project|session]
+rex-ade team edit [--scope project|session]
+rex-ade team validate [--scope project|session]
 rex-ade team member set @reviewer --harness codex --model default --reasoning xhigh --readonly
+rex-ade team member set @qa --harness claude --model default --scope session
 rex-ade team member rm @reviewer
 ```
 
 `team.md` 的 YAML frontmatter 常用字段：
 
-- `layout.board`: 设为 `false` 可在使用 `--team` 启动时关闭最左侧流程窗格（默认为 `true`）。
-- `layout.board_ratio`: 最左侧流程侧边栏宽度百分比，范围 `10..45`，默认 `16`。
+- `layout.board`: 设为 `false` 可在已有 `team.md`（项目级或会话级）生效启动时关闭最左侧流程窗格（默认为 `true`）。
+- `layout.board_ratio`: 最左侧流程侧边栏宽度百分比，范围 `10..45`，默认 `16`（项目级或会话级 `team.md` 生效时均会应用）。
 - `workflow`: 标准化协作流向列表。支持箭头写法（`"lead -> api_dev: assign & scope"`、`"api_dev <-> reviewer: discuss & review"`，兼容 `→`/`↔` 与 `|` 分隔说明）和结构化写法（`from`、`to`、`label`/`via`/`note`、`bidirectional`/`mode`）。`rex-ade team validate` 会检查端点是否存在、禁止自环与对 `all` 使用双向箭头。
 
 `model` 可填账号可用的模型名，或填 `default` 使用各 CLI 自身的默认模型。需要自定义启动参数时，参考 [harnesses.toml](../templates/harnesses.toml)。
@@ -50,20 +55,20 @@ rex-ade team member rm @reviewer
 
 ## 日常使用
 
-新标签页中运行 `rex-ade start`，会先将默认主控 `@lead` 拆到原终端左侧，再在主控左侧打开窄宽度 `workflow` 侧边栏（默认 `16%`，运行 `rex-ade board`，初始显示 `@lead` 和 `(no team.md yet)`），并自动关闭原启动终端让主控占据主工作区。后续由 `@lead` 编写 `team.md` 并拉起的成员会在 `@lead` 右侧展开，形成 `[ workflow | @lead（居中主区） | 成员列 ]`，并通过 `session.resize_pane` 维持侧边栏和主区比例。如需复用某个现成团队配置并预启动成员，可传 `rex-ade start --team /path/to/team.md @role`；`--board-ratio 18` 可调整左侧宽度，`--keep-shell` 可在最右侧保留原终端，`--no-board` 可跳过打开流程侧边栏。以下命令供 Agent 或排障使用。
+新标签页中运行 `rex-ade start`：若项目级 `team.md` 已存在，会自动加载其中的主控与流程（并支持直接 `rex-ade start @role` 预启动成员）；若尚不存在，则以空白群聊启动默认主控 `@lead`。两种情况都会先将主控拆到原终端左侧，再在主控左侧打开窄宽度 `workflow` 侧边栏（默认 `16%`，运行 `rex-ade board`），并自动关闭原启动终端让主控占据主工作区。后续拉起的成员会在主控右侧展开，形成 `[ workflow | 主控（居中主区） | 成员列 ]`，并通过 `session.resize_pane` 维持侧边栏和主区比例。如需为当前任务显式指定自定义团队文件，可传 `rex-ade start --team /path/to/team.md @role`；`--board-ratio 18` 可调整左侧宽度，`--keep-shell` 可在最右侧保留原终端，`--no-board` 可跳过打开流程侧边栏。以下命令供 Agent 或排障使用。
 
 | 命令 | 用途 |
 | --- | --- |
-| `rex-ade start --name auth-fix` | 为当前空白标签页任务指定可读名称 |
-| `rex-ade start --team FILE [@role]` | 显式加载指定 `team.md` 并可选预启动成员 |
+| `rex-ade start [--name auth-fix] [@role]` | 启动任务标签页（默认复用项目级 `team.md`，不存在时以空白群聊启动） |
+| `rex-ade start --team FILE [@role]` | 为当前任务显式加载指定 `team.md` 并可选预启动成员 |
 | `rex-ade resume [task]` | 打开现代交互式任务选择器或按名称恢复原布局与 Agent 会话（支持方向键、鼠标点击/双击/滚轮、`/` 搜索、右栏预览及 `r`/`a`/`d` 重命名/归档/删除；也支持 `--here`、`--new-tab`、`--last`、`--all`、`--fresh`、`--all-panes`、`--no-board`、`--keep-shell`） |
 | `rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json]` | 查看任务列表及关联会话数（默认显示全部项目未归档任务） |
-| `rex-ade task show <task>` | 查看任务布局快照、`team_file` 与绑定的 Agent Session ID |
+| `rex-ade task show <task>` | 查看任务布局快照、当前生效的 `team.md`（项目级/会话级）与绑定的 Agent Session ID |
 | `rex-ade task rename/archive/delete <task>` | 重命名、归档或删除任务记录 |
-| `rex-ade board [--team-file FILE] [--once] [--json]` | 打开或导出当前标签页的仓库、成员与协作流程面板 |
+| `rex-ade board [--team-file FILE] [--once] [--json]` | 打开或导出当前标签页的仓库、成员与生效 `team.md` 协作流程面板 |
 | `rex-ade setup` | 重新部署内嵌的 Skill、状态钩子与 Rex Lua 插件 |
 | `rex-ade status --json` | 查看注册成员与实时程序状态 |
-| `rex-ade spawn @role` | 从当前任务 `team.md` 邀请或复用成员 |
+| `rex-ade spawn @role` | 按「会话级覆盖 > 项目级默认」动态解析 `team.md` 并邀请或复用成员 |
 | `rex-ade send @role "请核对接口" [--steer\|--queue]` | 发送单行私聊（默认在支持引擎的 `working` 状态直接 steer 纠偏，`blocked` 自动排队） |
 | `rex-ade say "接口已冻结" [--steer\|--queue]` | 向其他在线成员广播 |
 | `rex-ade chat` | 查看当前页群消息和自己的私聊 |

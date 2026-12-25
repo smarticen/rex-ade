@@ -21,7 +21,7 @@ type StartOptions struct {
 	BoardRatio int
 	KeepShell  bool
 	TaskName   string
-	TeamFile   string // optional explicit team.md path; empty starts a blank group chat
+	TeamFile   string // optional explicit team.md path; empty uses project-level team.md if present, else starts a blank group chat
 }
 
 func (scheduler *Scheduler) Start(blockID, root string, members []string) ([]rex.Block, error) {
@@ -52,22 +52,23 @@ func (scheduler *Scheduler) StartWithOptions(blockID, root string, members []str
 	explicitTeamFile := ""
 	teamExists := false
 
-	if strings.TrimSpace(opts.TeamFile) == "" {
-		if len(members) > 0 {
-			return nil, fmt.Errorf("cannot pre-spawn %s on a blank task tab (no default team); run 'rex-ade start' and ask @lead to author team.md, or pass --team <file>", strings.Join(members, " "))
-		}
-		leadMember, err = scheduler.pickDefaultLead()
+	resolved, err := team.Resolve(team.ResolveOptions{
+		Paths:        scheduler.Paths,
+		ProjectKey:   record.Key,
+		ExplicitFile: opts.TeamFile,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(opts.TeamFile) != "" {
+		explicitTeamFile = resolved.Path
+	}
+
+	if explicitTeamFile != "" || resolved.Exists {
+		roster, err = team.Load(resolved.Path)
 		if err != nil {
-			return nil, err
-		}
-	} else {
-		absTeamFile, absErr := filepath.Abs(strings.TrimSpace(opts.TeamFile))
-		if absErr != nil {
-			return nil, absErr
-		}
-		roster, err = team.Load(absTeamFile)
-		if err != nil {
-			return nil, fmt.Errorf("load team.md (%s): %w", absTeamFile, err)
+			return nil, fmt.Errorf("load team.md (%s): %w", resolved.Path, err)
 		}
 		if issues := roster.Validate(scheduler.Registry); len(issues) > 0 {
 			return nil, fmt.Errorf("invalid team: %s", issues[0].String())
@@ -88,8 +89,15 @@ func (scheduler *Scheduler) StartWithOptions(blockID, root string, members []str
 			seen[name] = true
 		}
 		leadMember = roster.Members[roster.Lead]
-		explicitTeamFile = absTeamFile
 		teamExists = true
+	} else {
+		if len(members) > 0 {
+			return nil, fmt.Errorf("cannot pre-spawn %s without a team.md (default project team: %s); run 'rex-ade start' and ask @lead to author team.md, or pass --team <file>", strings.Join(members, " "), resolved.ProjectPath)
+		}
+		leadMember, err = scheduler.pickDefaultLead()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	roles := []string{"@" + leadMember.Name}
@@ -107,7 +115,7 @@ func (scheduler *Scheduler) StartWithOptions(blockID, root string, members []str
 			SessionID: anchor.SessionID,
 			WindowID:  anchor.WindowID,
 			WorkDir:   lead.WorkDir,
-			TeamFile:  lead.TeamFile,
+			TeamFile:  explicitTeamFile,
 			Member:    name,
 		})
 		if err != nil {
@@ -248,9 +256,18 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		taskBase = config.SanitizeSlug(taskName)
 	}
 	task := registry.NextTaskID(taskBase)
-	taskTeamFile := explicitTeamFile
-	if taskTeamFile == "" {
-		taskTeamFile = scheduler.Paths.TaskTeamFilePath(record.Key, task)
+	projectTeamFile := scheduler.Paths.ProjectTeamFilePath(record.Key)
+	sessionTeamFile := scheduler.Paths.TaskTeamFilePath(record.Key, task)
+	effectiveTeamFile := projectTeamFile
+	effectiveScope := team.ScopeProject
+	pinBoardTeamFile := ""
+	if explicitTeamFile != "" {
+		if filepath.Clean(explicitTeamFile) != filepath.Clean(projectTeamFile) {
+			sessionTeamFile = explicitTeamFile
+			effectiveTeamFile = explicitTeamFile
+			effectiveScope = team.ScopeSession
+			pinBoardTeamFile = explicitTeamFile
+		}
 	}
 	cwd := record.Root
 	defaultWT := roster != nil && roster.Layout.DefaultWorktree
@@ -273,13 +290,17 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 			}
 		}
 		sort.Strings(available)
-		prompt = fmt.Sprintf("You are %s, coordinator among equal peers in this Rex tab. Active: %s. Available: %s. Team file: %s (edit and run 'rex-ade team validate' to adjust roles/workflow). %sWait for the user's request. Handle simple work yourself. For team work read %s. Invite a missing peer once with rex-ade spawn @role. Report setup, readiness, and final answers directly to the user in your own reply—NEVER send user-facing status summaries or spawn/ready announcements to teammates via rex-ade say or rex-ade send. If the user only asks to create/prepare a teammate without assigning work yet, spawn it and leave it idle. Only call rex-ade send @role '<clear task, scope, constraints, deliverables>' --expect-reply when assigning actual work or asking a specific question. Reuse the same peer across turns. Never use subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], strings.Join(roles, ", "), strings.Join(available, ", "), taskTeamFile, formatWorkflowPrompt(roster), scheduler.Paths.SkillFile) + peerProtocol + " " + session.FormatMarker(leadPaneToken)
+		teamHint := fmt.Sprintf("Team file (project-level): %s (session override: %s; edit the active team file and run 'rex-ade team validate' to adjust roles/workflow; only create the session override with '--scope session' if the user explicitly asks for a task/session-specific team).", effectiveTeamFile, sessionTeamFile)
+		if effectiveScope == team.ScopeSession {
+			teamHint = fmt.Sprintf("Team file (session-level): %s (project-level: %s; edit the active session team file and run 'rex-ade team validate' to adjust roles/workflow).", effectiveTeamFile, projectTeamFile)
+		}
+		prompt = fmt.Sprintf("You are %s, coordinator among equal peers in this Rex tab. Active: %s. Available: %s. %s %sWait for the user's request. Handle simple work yourself. For team work read %s. Invite a missing peer once with rex-ade spawn @role. Report setup, readiness, and final answers directly to the user in your own reply—NEVER send user-facing status summaries or spawn/ready announcements to teammates via rex-ade say or rex-ade send. If the user only asks to create/prepare a teammate without assigning work yet, spawn it and leave it idle. Only call rex-ade send @role '<clear task, scope, constraints, deliverables>' --expect-reply when assigning actual work or asking a specific question. Reuse the same peer across turns. Never use subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], strings.Join(roles, ", "), strings.Join(available, ", "), teamHint, formatWorkflowPrompt(roster), scheduler.Paths.SkillFile) + peerProtocol + " " + session.FormatMarker(leadPaneToken)
 	} else {
 		repoInfo := ""
 		if len(record.Repos) > 1 || (len(record.Repos) == 1 && record.Repos[0] != ".") {
 			repoInfo = fmt.Sprintf("Repos: [%s]. ", strings.Join(record.Repos, ", "))
 		}
-		prompt = fmt.Sprintf("You are %s in a blank Rex group chat tab (no teammates and no team.md yet). %sPer-task team file: %s (not created yet). Skill: %s. Wait for the user's request. Handle simple tasks directly without creating a team. For complex tasks or when the user asks you to build a team, read %s, run 'rex-ade doctor --json' to verify installed harnesses, author %s (following the user's instructions or designing a fitting team yourself), run 'rex-ade team validate', then spawn teammates with rex-ade spawn @role. Report team setup, readiness, and final answers directly to the user in your own reply—NEVER send user-facing status summaries or spawn/ready announcements to teammates via rex-ade say or rex-ade send. If the user only asks to create/prepare a teammate without assigning work yet, spawn it and leave it idle. Only call rex-ade send @role '<clear task, scope, constraints, deliverables>' --expect-reply when assigning actual work or asking a specific question. Reuse live peers across turns. Never use native subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], repoInfo, taskTeamFile, scheduler.Paths.SkillFile, scheduler.Paths.SkillFile, taskTeamFile) + peerProtocol + " " + session.FormatMarker(leadPaneToken)
+		prompt = fmt.Sprintf("You are %s in a blank Rex group chat tab (no teammates and no team.md yet). %sDefault project team file: %s (not created yet; shared across tasks in this project). Session-only override path: %s (only use this with '--scope session' when the user explicitly asks for a separate team for this task/session). Skill: %s. Wait for the user's request. Handle simple tasks directly without creating a team. For complex tasks or when the user asks you to build a team, read %s, run 'rex-ade doctor --json' to verify installed harnesses, author %s by default (or %s only if the user explicitly asks for a task/session-only team), run 'rex-ade team validate', then spawn teammates with rex-ade spawn @role. Report team setup, readiness, and final answers directly to the user in your own reply—NEVER send user-facing status summaries or spawn/ready announcements to teammates via rex-ade say or rex-ade send. If the user only asks to create/prepare a teammate without assigning work yet, spawn it and leave it idle. Only call rex-ade send @role '<clear task, scope, constraints, deliverables>' --expect-reply when assigning actual work or asking a specific question. Reuse live peers across turns. Never use native subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], repoInfo, projectTeamFile, sessionTeamFile, scheduler.Paths.SkillFile, scheduler.Paths.SkillFile, projectTeamFile, sessionTeamFile) + peerProtocol + " " + session.FormatMarker(leadPaneToken)
 	}
 	contextFile := filepath.Join(scheduler.Paths.ContextDir, record.Key+"-"+task+".md")
 	if err := os.WriteFile(contextFile, []byte(prompt), 0600); err != nil {
@@ -303,7 +324,18 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 	}
 
 	command = appendHarnessAccessDirs(command, lead.Harness, lead.Permission, scheduler.Paths)
-	env := map[string]string{"REX_ADE_ROOT": record.Root, "REX_ADE_TASK": task, "REX_ADE_ROLE": lead.Name, "REX_ADE_TEAM_FILE": taskTeamFile, "REX_ADE_PROJECT": record.Key, "REX_ADE_SKILL": scheduler.Paths.SkillFile, "REX_ADE_REPOS": strings.Join(record.Repos, ",")}
+	env := map[string]string{
+		"REX_ADE_ROOT":              record.Root,
+		"REX_ADE_TASK":              task,
+		"REX_ADE_ROLE":              lead.Name,
+		"REX_ADE_TEAM_FILE":         effectiveTeamFile,
+		"REX_ADE_PROJECT_TEAM_FILE": projectTeamFile,
+		"REX_ADE_TASK_TEAM_FILE":    sessionTeamFile,
+		"REX_ADE_TEAM_SCOPE":        string(effectiveScope),
+		"REX_ADE_PROJECT":           record.Key,
+		"REX_ADE_SKILL":             scheduler.Paths.SkillFile,
+		"REX_ADE_REPOS":             strings.Join(record.Repos, ","),
+	}
 
 	showBoard := !opts.NoBoard
 	if roster != nil {
@@ -350,6 +382,10 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		for k, v := range env {
 			boardEnv[k] = v
 		}
+		boardCmd := []string{binary, "board", "--session", anchor.SessionID, "--window", anchor.WindowID, "--root", record.Root}
+		if pinBoardTeamFile != "" {
+			boardCmd = append(boardCmd, "--team-file", pinBoardTeamFile)
+		}
 		boardBlock, err = scheduler.Client.SplitBlock(rex.SplitRequest{
 			SessionID:   anchor.SessionID,
 			WindowID:    anchor.WindowID,
@@ -358,7 +394,7 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 			Ratio:       boardRatio,
 			Label:       pickBoardLabel(blocks),
 			Cwd:         cwd,
-			Command:     []string{binary, "board", "--session", anchor.SessionID, "--window", anchor.WindowID, "--root", record.Root, "--team-file", taskTeamFile},
+			Command:     boardCmd,
 			Env:         boardEnv,
 			Focus:       false,
 		})
@@ -403,7 +439,7 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		Project:   record.Key,
 		Root:      record.Root,
 		WorkDir:   cwd,
-		TeamFile:  taskTeamFile,
+		TeamFile:  sessionTeamFile,
 		SessionID: anchor.SessionID,
 		WindowID:  anchor.WindowID,
 		Manual:    true,
@@ -443,5 +479,14 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		_ = scheduler.Client.CloseBlock(block.ID)
 		return TaskResult{}, err
 	}
-	return TaskResult{LeadBlock: block, BoardBlock: boardBlock, TeamFile: taskTeamFile, WorkDir: cwd, ColdStart: !teamExists}, nil
+	return TaskResult{
+		LeadBlock:       block,
+		BoardBlock:      boardBlock,
+		TeamFile:        effectiveTeamFile,
+		ProjectTeamFile: projectTeamFile,
+		TaskTeamFile:    sessionTeamFile,
+		TeamScope:       effectiveScope,
+		WorkDir:         cwd,
+		ColdStart:       !teamExists,
+	}, nil
 }

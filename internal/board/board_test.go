@@ -442,3 +442,136 @@ workflow:
 		t.Fatalf("expected live board refresh to render @captain, got:\n%s", out.String())
 	}
 }
+
+func TestCollectTeamScopePrecedence(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.NewPaths(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "state"))
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(tmp, "scoped-repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := paths.RegisterProject(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, _ := config.LoadHarnessRegistry("", mockLookPath("codex"))
+
+	mc := rex.NewMockClient()
+	ses, _ := mc.CreateSession(rec.SessionLabel, repo)
+	win, _, _ := mc.CreateWindow(ses.ID, "tab1", repo, nil, nil)
+
+	sessionTeamFile := paths.TaskTeamFilePath(rec.Key, "tab1")
+	projectTeamFile := paths.ProjectTeamFilePath(rec.Key)
+
+	store, err := state.Open(paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	store.Tasks["tab1"] = &state.Task{
+		ID: "tab1", Project: rec.Key, Root: repo, TeamFile: sessionTeamFile,
+		SessionID: ses.ID, WindowID: win.ID, Status: state.TaskStatusActive,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.Save(); err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	store.Close()
+
+	baseOpts := CollectOptions{
+		Paths:     paths,
+		Registry:  reg,
+		Client:    mc,
+		Root:      repo,
+		SessionID: ses.ID,
+		WindowID:  win.ID,
+		Now:       func() time.Time { return now },
+		GitBranch: func(string) string { return "main" },
+	}
+
+	// 1. Neither exists -> blank.
+	snapBlank := Collect(baseOpts)
+	if snapBlank.TeamSource != "blank" || snapBlank.TeamScope != "" {
+		t.Fatalf("expected blank snapshot, got %+v", snapBlank)
+	}
+
+	// 2. Project-level exists -> board loads project-level team.
+	projectDoc := `---
+version: 1
+layout:
+  mode: sidebar
+  max_panes: 3
+lead: proj_lead
+members:
+  proj_lead:
+    harness: codex
+    role: Project Lead
+workflow:
+  - "user -> proj_lead: project flow"
+---
+`
+	if err := os.WriteFile(projectTeamFile, []byte(projectDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snapProj := Collect(baseOpts)
+	if snapProj.TeamSource != "team.md" || snapProj.TeamScope != "project" || snapProj.TeamFile != projectTeamFile || len(snapProj.Members) != 1 || snapProj.Members[0].Alias != "@proj_lead" {
+		t.Fatalf("expected project team snapshot, got %+v", snapProj)
+	}
+	if rendered := Render(snapProj, RenderOptions{Width: 34, Height: 24, Color: false}); !strings.Contains(rendered, "team.md (project)") {
+		t.Fatalf("expected footer to show team.md (project), got:\n%s", rendered)
+	}
+
+	// 3. Session-level created -> board switches to session-level team.
+	sessionDoc := `---
+version: 1
+layout:
+  mode: sidebar
+  max_panes: 3
+lead: sess_lead
+members:
+  sess_lead:
+    harness: codex
+    role: Session Lead
+workflow:
+  - "user -> sess_lead: session flow"
+---
+`
+	if err := os.WriteFile(sessionTeamFile, []byte(sessionDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snapSess := Collect(baseOpts)
+	if snapSess.TeamSource != "team.md" || snapSess.TeamScope != "session" || snapSess.TeamFile != sessionTeamFile || len(snapSess.Members) != 1 || snapSess.Members[0].Alias != "@sess_lead" {
+		t.Fatalf("expected session team snapshot to override project, got %+v", snapSess)
+	}
+	if rendered := Render(snapSess, RenderOptions{Width: 34, Height: 24, Color: false}); !strings.Contains(rendered, "team.md (session)") {
+		t.Fatalf("expected footer to show team.md (session), got:\n%s", rendered)
+	}
+
+	// 4. Explicit --team-file overrides both session and project.
+	explicitFile := filepath.Join(tmp, "explicit.md")
+	explicitDoc := `---
+version: 1
+layout:
+  mode: sidebar
+  max_panes: 3
+lead: exp_lead
+members:
+  exp_lead:
+    harness: codex
+    role: Explicit Lead
+---
+`
+	if err := os.WriteFile(explicitFile, []byte(explicitDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	expOpts := baseOpts
+	expOpts.TeamFile = explicitFile
+	snapExp := Collect(expOpts)
+	if snapExp.TeamSource != "team.md" || snapExp.TeamScope != "explicit" || snapExp.TeamFile != explicitFile || len(snapExp.Members) != 1 || snapExp.Members[0].Alias != "@exp_lead" {
+		t.Fatalf("expected explicit team snapshot to win, got %+v", snapExp)
+	}
+}

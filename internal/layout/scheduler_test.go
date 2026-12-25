@@ -209,3 +209,57 @@ func TestProjectIdentityAndIsolation(testingContext *testing.T) {
 		}
 	}
 }
+
+func TestCreateTaskReusesProjectTeam(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.NewPaths(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "state"))
+	reg, err := config.LoadHarnessRegistry("", testLookPath("codex", "claude"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc := rex.NewMockClient()
+	sched := &Scheduler{Client: mc, Paths: paths, Registry: reg}
+
+	wsDir := filepath.Join(tmp, "proj-reuse")
+	if err := os.MkdirAll(filepath.Join(wsDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	openRes, err := sched.OpenProject(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectTeamFile := paths.ProjectTeamFilePath(openRes.Project.Key)
+	tm := &team.Team{
+		Version: 1,
+		Layout:  team.LayoutConfig{Mode: "sidebar", MaxPanes: 3, BoardRatio: 16},
+		Lead:    "architect",
+		Members: map[string]team.Member{
+			"architect": {Name: "architect", Harness: "codex", Model: "default", Reasoning: "high", Permission: "full", Lifecycle: "teammate", Role: "Architect"},
+			"coder":     {Name: "coder", Harness: "claude", Model: "default", Reasoning: "medium", Permission: "full", Lifecycle: "teammate", Role: "Coder"},
+		},
+	}
+	if err := team.SaveWithSnapshot(paths, openRes.Project.Key, projectTeamFile, tm); err != nil {
+		t.Fatal(err)
+	}
+
+	taskRes, err := sched.CreateTask(openRes.Project, openRes.Session.ID, "payments", false)
+	if err != nil {
+		t.Fatalf("CreateTask with project team failed: %v", err)
+	}
+	if taskRes.ColdStart || taskRes.TeamScope != team.ScopeProject || taskRes.TeamFile != projectTeamFile || taskRes.LeadBlock.Label != "@architect" {
+		t.Fatalf("unexpected CreateTask result with project team: %+v", taskRes)
+	}
+	if taskRes.TaskTeamFile == "" || taskRes.TaskTeamFile == projectTeamFile {
+		t.Fatalf("expected distinct session override path, got %q", taskRes.TaskTeamFile)
+	}
+
+	store, err := state.Open(paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := store.Tasks["payments"]
+	store.Close()
+	if stored == nil || stored.TeamFile != taskRes.TaskTeamFile {
+		t.Fatalf("expected Task.TeamFile to preserve session path %q, got %+v", taskRes.TaskTeamFile, stored)
+	}
+}

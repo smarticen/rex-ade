@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Usage Guide](docs/usage.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT](LICENSE)
 
-Run a dynamic team of local coding agents in one [Rex](https://www.superlogical.com/rex/docs) tab. Every new task tab starts as an isolated **blank group chat** with only the default lead agent (`@lead`, preferring `codex`) and a skill that teaches it how to author a per-task `team.md` on demand—either following your instructions or autonomously for complex tasks—with a compact live workflow pane on the left.
+Run a dynamic team of local coding agents in one [Rex](https://www.superlogical.com/rex/docs) tab. Each project shares a **project-level `team.md`** by default so new task tabs reuse your team immediately; before one is authored, tabs start as a clean group chat with the default lead agent (`@lead`, preferring `codex`), and you can create an isolated **session-level `team.md`** override whenever a specific task needs its own team.
 
 > [!WARNING]
 > Default lead permissions request full access. Codex runs without a sandbox or approval prompts. Claude Code and Antigravity skip permission checks. Even reviewers can modify files unless restricted. Use trusted projects or [configure restricted permissions](docs/usage.md) before starting.
@@ -42,14 +42,15 @@ rex-ade start
 
 Your tab is laid out automatically:
 
-- **Leftmost narrow sidebar (`workflow`)**: live `rex-ade board` view (default `16%` width) showing project repositories & branches, **only the active members currently in this tab** (starting with `@lead` only and `(no team.md yet)`), active collaboration routes, and recent messages. Roles and routes appear dynamically once `@lead` authors and validates this tab's `team.md`.
-- **Main center pane (`@lead`)**: default lead agent (prefers `codex` when installed) equipped with the dynamic `SKILL.md`. Handles simple requests directly, or writes this tab's isolated `team.md` and spawns teammates when needed. The original launcher shell pane closes automatically on success (pass `--keep-shell` to keep it on the right).
-- **Right column (spawned teammates)**: peers spawned by `@lead` open to the right of `@lead`, forming `[ workflow | @lead (center) | teammates ]` while keeping the sidebar narrow.
+- **Leftmost narrow sidebar (`workflow`)**: live `rex-ade board` view (default `16%` width) showing project repositories & branches, **only the active members currently in this tab**, active collaboration routes, and recent messages. If a project-level `team.md` exists, its workflow is shown immediately; otherwise it starts with `@lead` and `(no team.md yet)` and updates live once authored (automatically preferring any session-level override).
+- **Main center pane (`@lead` or your configured lead)**: uses the lead from project-level `team.md` when present (or defaults to `@lead`, preferring `codex`) equipped with the embedded `SKILL.md`. Handles simple requests directly, reuses or updates the project team by default, or creates a session-only override when explicitly asked. The original launcher shell pane closes automatically on success (pass `--keep-shell` to keep it on the right).
+- **Right column (spawned teammates)**: peers spawned by the lead open to the right of the lead pane, forming `[ workflow | lead (center) | teammates ]` while keeping the sidebar narrow.
 
 Optional flags:
 
 ```sh
-rex-ade start --team /path/to/team.md @api_dev   # Opt in to an explicit team.md and pre-spawn roles
+rex-ade start @api_dev                           # Reuse project-level team.md and pre-spawn roles
+rex-ade start --team /path/to/team.md @api_dev   # Override this tab with an explicit team.md file
 rex-ade start --name auth-fix                    # Give this task a friendly name for resume & task management
 rex-ade start --board-ratio 18                   # Adjust leftmost workflow sidebar width (10..45%, default 16)
 rex-ade start --keep-shell                       # Keep the original launcher shell pane on the right
@@ -76,14 +77,16 @@ Then describe what you want—either a simple request, an explicit team request,
 
 Keep the panes open to follow up with the same team in the next round.
 
-## Dynamic per-task workflow (`team.md`)
+## Layered team workflow (`team.md`: project default + session override)
 
-There is **no default team** and no shared project-wide `team.md`. Every task tab gets its own isolated `$REX_ADE_TEAM_FILE` under `~/.config/rex-ade/teams/<project>--<task>.md`, created only when a task needs teammates:
+`team.md` lives outside your Git repositories under `~/.config/rex-ade/teams/` with two layers:
 
-- Ask `@lead` to create a team matching your description, or let `@lead` design one autonomously using the embedded [Skill](skill/SKILL.md).
-- Inspect, edit, validate, or roll back the current tab's file with `rex-ade team path`, `rex-ade team edit`, `rex-ade team validate`, `rex-ade team member set|rm`, `rex-ade team history`, and `rex-ade team undo` (pass `--file <path>` outside a tab).
+- **Project-level (default)**: `~/.config/rex-ade/teams/<project>.md` (`$REX_ADE_PROJECT_TEAM_FILE`) — shared and reused automatically whenever you open a new task tab in this project.
+- **Session/task-level (override)**: `~/.config/rex-ade/teams/<project>--<task>.md` (`$REX_ADE_TASK_TEAM_FILE`) — created only when you explicitly ask for a separate team for the current task (or pass `--team FILE` / `--scope session`).
+- **Priority**: if a session-level `team.md` exists, reading, spawning, board display, and `rex-ade team ...` edits use the session-level file; otherwise they use the project-level file. When neither exists, edits default to the project-level file unless `--scope session` is specified.
+- Inspect, edit, validate, or roll back with `rex-ade team path`, `rex-ade team edit`, `rex-ade team validate`, `rex-ade team member set|rm`, `rex-ade team history`, and `rex-ade team undo` (add `--scope project|session` or `--file <path>` to target a specific layer).
 
-Example `team.md` written by `@lead` for a specific task:
+Example `team.md`:
 
 ```yaml
 ---
@@ -92,7 +95,7 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
-  board_ratio: 16          # set board: false to disable the workflow pane when launched with --team
+  board_ratio: 16          # set board: false to disable the workflow pane when an existing team.md is active
 lead: lead
 members:
   lead:

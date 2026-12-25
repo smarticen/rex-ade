@@ -30,7 +30,8 @@ type OpenProjectResult struct {
 }
 
 // OpenProject ensures a Rex session exists for projectRoot (single-repo or multi-repo workspace).
-// Each task tab opened inside the session starts as a blank group chat with its own per-task team.md.
+// New task tabs reuse the project-level team.md by default when present, or start as a blank group chat
+// with optional session-level overrides.
 func (s *Scheduler) OpenProject(projectRoot string) (OpenProjectResult, error) {
 	rec, err := s.Paths.RegisterProject(projectRoot)
 	if err != nil {
@@ -78,34 +79,37 @@ func (s *Scheduler) OpenProject(projectRoot string) (OpenProjectResult, error) {
 
 // TaskResult describes a newly created task tab and its lead agent block.
 type TaskResult struct {
-	Window      rex.Window
-	BoardBlock  rex.Block
-	LeadBlock   rex.Block
-	LeadCommand []string
-	ContextFile string
-	TeamFile    string
-	WorkDir     string
-	WorktreeNew bool
-	ColdStart   bool // true when launched without a pre-existing team.md
+	Window          rex.Window
+	BoardBlock      rex.Block
+	LeadBlock       rex.Block
+	LeadCommand     []string
+	ContextFile     string
+	TeamFile        string
+	ProjectTeamFile string
+	TaskTeamFile    string
+	TeamScope       team.Scope
+	WorkDir         string
+	WorktreeNew     bool
+	ColdStart       bool // true when launched without a pre-existing team.md
 }
 
 // BuildLeadContext produces a minimal pointer appended silently to the lead agent's
-// startup instructions. Supports both blank group-chat tabs (no team.md yet) and
-// explicitly provided team.md files, including discovered multi-repo workspace layout.
-func BuildLeadContext(rec config.ProjectRecord, leadRole, teamFile, skillFile string, teamExists bool) string {
+// startup instructions. Supports both project-level team.md reuse and blank group-chat tabs,
+// including discovered multi-repo workspace layout and session-level override paths.
+func BuildLeadContext(rec config.ProjectRecord, leadRole, projectTeamFile, taskTeamFile, skillFile string, teamExists bool) string {
 	repoInfo := ""
 	if len(rec.Repos) > 1 || (len(rec.Repos) == 1 && rec.Repos[0] != ".") {
 		repoInfo = fmt.Sprintf(" repos=[%s]", strings.Join(rec.Repos, ","))
 	}
 	if teamExists {
 		return fmt.Sprintf(
-			"[rex-ade] role=@%s%s team=%s (exists) skill=%s. Only read team.md and SKILL.md when you need to spawn/message teammates or update team config.",
-			leadRole, repoInfo, teamFile, skillFile,
+			"[rex-ade] role=@%s%s team=%s (project-level, exists; session override=%s) skill=%s. Only read team.md and SKILL.md when you need to spawn/message teammates or update team config (edit project team by default; only create session override with '--scope session' if explicitly asked for a task-specific team).",
+			leadRole, repoInfo, projectTeamFile, taskTeamFile, skillFile,
 		)
 	}
 	return fmt.Sprintf(
-		"[rex-ade] role=@%s%s blank group chat tab; team=%s (not created yet) skill=%s. Handle simple tasks directly. For complex tasks or when the user asks to create a team, read SKILL.md, run 'rex-ade doctor --json', author team.md for this task, run 'rex-ade team validate', and spawn needed teammates. Do not message newly spawned teammates until assigning concrete work.",
-		leadRole, repoInfo, teamFile, skillFile,
+		"[rex-ade] role=@%s%s blank group chat tab; default project team=%s (not created yet; session override=%s) skill=%s. Handle simple tasks directly. For complex tasks or when the user asks to create a team, read SKILL.md, run 'rex-ade doctor --json', author project team.md by default (or session override with '--scope session' only if the user explicitly asks for a task-only team), run 'rex-ade team validate', and spawn needed teammates. Do not message newly spawned teammates until assigning concrete work.",
+		leadRole, repoInfo, projectTeamFile, taskTeamFile, skillFile,
 	)
 }
 
@@ -145,9 +149,9 @@ func (s *Scheduler) pickDefaultLead() (team.Member, error) {
 	return team.Member{}, fmt.Errorf("no supported agent CLI installed locally (supported: codex, claude, agy, dsh, opencode, pi)")
 }
 
-// CreateTask creates a new task Tab in the project session as a blank group chat,
-// optionally provisions a git worktree, and starts the default lead agent with an
-// isolated per-task REX_ADE_TEAM_FILE and silent startup context.
+// CreateTask creates a new task Tab in the project session, reusing the project-level team.md
+// when present (or starting as a blank group chat targeting project-level team.md by default),
+// optionally provisions a git worktree, and exports layered team environment variables.
 func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string, useWorktree bool) (TaskResult, error) {
 	registry, err := state.Open(s.Paths.StateDir)
 	if err != nil {
@@ -166,18 +170,45 @@ func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string,
 		}
 	}
 	taskSlug := taskBase
-	lead, err := s.pickDefaultLead()
+
+	resolved, err := team.Resolve(team.ResolveOptions{
+		Paths:      s.Paths,
+		ProjectKey: rec.Key,
+	})
 	if err != nil {
 		return TaskResult{}, err
+	}
+
+	var roster *team.Team
+	var lead team.Member
+	teamExists := false
+	if resolved.Exists {
+		roster, err = team.Load(resolved.Path)
+		if err != nil {
+			return TaskResult{}, fmt.Errorf("load team.md (%s): %w", resolved.Path, err)
+		}
+		if issues := roster.Validate(s.Registry); len(issues) > 0 {
+			return TaskResult{}, fmt.Errorf("invalid team: %s", issues[0].String())
+		}
+		lead = roster.Members[roster.Lead]
+		teamExists = true
+	} else {
+		lead, err = s.pickDefaultLead()
+		if err != nil {
+			return TaskResult{}, err
+		}
 	}
 
 	if err := s.Paths.EnsureDirs(); err != nil {
 		return TaskResult{}, err
 	}
 	taskID := registry.NextTaskID(taskSlug)
-	taskTeamFile := s.Paths.TaskTeamFilePath(rec.Key, taskID)
+	projectTeamFile := s.Paths.ProjectTeamFilePath(rec.Key)
+	sessionTeamFile := s.Paths.TaskTeamFilePath(rec.Key, taskID)
+	effectiveTeamFile := projectTeamFile
+	effectiveScope := team.ScopeProject
 	leadSessionID, leadPaneToken := session.Prepare(lead.Harness, s.Paths.SessionsDir, taskID, "@"+lead.Name)
-	ctxText := BuildLeadContext(rec, lead.Name, taskTeamFile, s.Paths.SkillFile, false) + " " + session.FormatMarker(leadPaneToken)
+	ctxText := BuildLeadContext(rec, lead.Name, projectTeamFile, sessionTeamFile, s.Paths.SkillFile, teamExists) + " " + session.FormatMarker(leadPaneToken)
 	ctxFile := filepath.Join(s.Paths.ContextDir, fmt.Sprintf("%s-%s.md", rec.Key, taskID))
 	if err := os.WriteFile(ctxFile, []byte(ctxText+"\n"), 0o644); err != nil {
 		return TaskResult{}, err
@@ -198,7 +229,8 @@ func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string,
 
 	workDir := rec.Root
 	wtCreated := false
-	if useWorktree || lead.Worktree == "isolated" {
+	defaultWT := roster != nil && roster.Layout.DefaultWorktree
+	if useWorktree || defaultWT || lead.Worktree == "isolated" {
 		if len(rec.Repos) != 1 || rec.Repos[0] != "." {
 			return TaskResult{}, fmt.Errorf("task isolation requires a single Git root")
 		}
@@ -211,12 +243,16 @@ func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string,
 	}
 
 	env := map[string]string{
-		"REX_ADE_ROOT": rec.Root, "REX_ADE_PROJECT": rec.Key,
-		"REX_ADE_TEAM_FILE": taskTeamFile,
-		"REX_ADE_SKILL":     s.Paths.SkillFile,
-		"REX_ADE_REPOS":     strings.Join(rec.Repos, ","),
-		"REX_ADE_TASK":      taskSlug,
-		"REX_ADE_ROLE":      lead.Name,
+		"REX_ADE_ROOT":              rec.Root,
+		"REX_ADE_PROJECT":           rec.Key,
+		"REX_ADE_TEAM_FILE":         effectiveTeamFile,
+		"REX_ADE_PROJECT_TEAM_FILE": projectTeamFile,
+		"REX_ADE_TASK_TEAM_FILE":    sessionTeamFile,
+		"REX_ADE_TEAM_SCOPE":        string(effectiveScope),
+		"REX_ADE_SKILL":             s.Paths.SkillFile,
+		"REX_ADE_REPOS":             strings.Join(rec.Repos, ","),
+		"REX_ADE_TASK":              taskSlug,
+		"REX_ADE_ROLE":              lead.Name,
 	}
 
 	win, blk, err := s.Client.CreateWindow(sessionID, "task:"+taskSlug, workDir, argv, env)
@@ -258,7 +294,7 @@ func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string,
 		Project:   rec.Key,
 		Root:      rec.Root,
 		WorkDir:   workDir,
-		TeamFile:  taskTeamFile,
+		TeamFile:  sessionTeamFile,
 		SessionID: sessionID,
 		WindowID:  win.ID,
 		Manual:    false,
@@ -294,14 +330,17 @@ func (s *Scheduler) CreateTask(rec config.ProjectRecord, sessionID, slug string,
 	blk.Label = "@" + lead.Name
 
 	return TaskResult{
-		Window:      win,
-		LeadBlock:   blk,
-		LeadCommand: argv,
-		ContextFile: ctxFile,
-		TeamFile:    taskTeamFile,
-		WorkDir:     workDir,
-		WorktreeNew: wtCreated,
-		ColdStart:   true,
+		Window:          win,
+		LeadBlock:       blk,
+		LeadCommand:     argv,
+		ContextFile:     ctxFile,
+		TeamFile:        effectiveTeamFile,
+		ProjectTeamFile: projectTeamFile,
+		TaskTeamFile:    sessionTeamFile,
+		TeamScope:       effectiveScope,
+		WorkDir:         workDir,
+		WorktreeNew:     wtCreated,
+		ColdStart:       !teamExists,
 	}, nil
 }
 
@@ -378,12 +417,25 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 	if task != nil {
 		taskTeamFile = task.TeamFile
 	}
-	teamFile := firstNonEmptyStr(opts.TeamFile, taskTeamFile, s.Paths.TaskTeamFilePath(rec.Key, taskID))
+	resolved, err := team.Resolve(team.ResolveOptions{
+		Paths:        s.Paths,
+		ProjectKey:   rec.Key,
+		TaskID:       taskID,
+		TaskTeamFile: taskTeamFile,
+		ExplicitFile: opts.TeamFile,
+	})
+	if err != nil {
+		return SpawnResult{}, err
+	}
+	if !resolved.Exists {
+		if strings.TrimSpace(opts.TeamFile) != "" {
+			return SpawnResult{}, fmt.Errorf("no team.md found at %s — author team.md (see %s) and run 'rex-ade team validate' before spawning @%s", resolved.Path, s.Paths.SkillFile, name)
+		}
+		return SpawnResult{}, fmt.Errorf("no team.md found (project default: %s; session override: %s) — author team.md (see %s) and run 'rex-ade team validate' before spawning @%s", resolved.ProjectPath, resolved.SessionPath, s.Paths.SkillFile, name)
+	}
+	teamFile := resolved.Path
 	tm, err := team.Load(teamFile)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return SpawnResult{}, fmt.Errorf("no team.md found at %s — author team.md for this task (see %s) and run 'rex-ade team validate' before spawning @%s", teamFile, s.Paths.SkillFile, name)
-		}
 		return SpawnResult{}, fmt.Errorf("load team.md (%s): %w", teamFile, err)
 	}
 	if issues := tm.Validate(s.Registry); len(issues) > 0 {
@@ -577,9 +629,17 @@ func (s *Scheduler) SpawnMember(rec config.ProjectRecord, opts SpawnOptions) (Sp
 		}
 	}
 	env := map[string]string{
-		"REX_ADE_ROOT": rec.Root, "REX_ADE_PROJECT": rec.Key, "REX_ADE_TEAM_FILE": teamFile, "REX_ADE_SKILL": s.Paths.SkillFile, "REX_ADE_REPOS": strings.Join(rec.Repos, ","), "REX_ADE_TASK": opts.TaskSlug,
-		"REX_ADE_ROLE":      strings.TrimPrefix(alias, "@"),
-		"REX_ADE_LIFECYCLE": lifecycle,
+		"REX_ADE_ROOT":              rec.Root,
+		"REX_ADE_PROJECT":           rec.Key,
+		"REX_ADE_TEAM_FILE":         teamFile,
+		"REX_ADE_PROJECT_TEAM_FILE": resolved.ProjectPath,
+		"REX_ADE_TASK_TEAM_FILE":    resolved.SessionPath,
+		"REX_ADE_TEAM_SCOPE":        resolved.EnvScope(),
+		"REX_ADE_SKILL":             s.Paths.SkillFile,
+		"REX_ADE_REPOS":             strings.Join(rec.Repos, ","),
+		"REX_ADE_TASK":              opts.TaskSlug,
+		"REX_ADE_ROLE":              strings.TrimPrefix(alias, "@"),
+		"REX_ADE_LIFECYCLE":         lifecycle,
 	}
 
 	blk, err := s.Client.SplitBlock(rex.SplitRequest{

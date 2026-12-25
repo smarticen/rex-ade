@@ -1,18 +1,40 @@
 ---
 name: rex-ade
-description: Dynamically design and coordinate per-task multi-agent teams inside a blank Rex group chat tab by authoring $REX_ADE_TEAM_FILE on demand.
+description: Design, reuse, and coordinate project-level (default) and session-level (explicit override) multi-agent teams inside a Rex tab.
 ---
 
 # rex-ade Agent Skill
 
-You are running inside a **rex-ade** managed Rex terminal session (`$REX_ADE_TEAM_FILE` is set).
+You are running inside a **rex-ade** managed Rex terminal session.
 
-Every new task tab starts as a **blank group chat**: there is **no default team** and `$REX_ADE_TEAM_FILE` does not exist yet. Each tab has its own isolated `$REX_ADE_TEAM_FILE`, so designing a team here never leaks into other tabs or projects.
+## Layered Team Scope (Project Default + Session Override)
 
-## When to Create a Team
-- **Simple tasks**: Handle the request directly as `@lead` without creating `$REX_ADE_TEAM_FILE` or spawning teammates.
-- **User-specified team**: When the user asks for specific roles, agent CLIs/models, repo ownership, or workflow edges, translate their specification directly into `$REX_ADE_TEAM_FILE`, validate it, and spawn the requested teammates.
-- **Autonomous team design**: When a task is complex or naturally splits across distinct concerns (e.g., backend + frontend, implementation + independent review, investigation + fix + tests) and the user did not prescribe a team, design a minimal, focused team (typically 1–3 roles) tailored to the task, author `$REX_ADE_TEAM_FILE`, validate it, and coordinate the work.
+`rex-ade` organizes `team.md` into two layers (both stored outside the Git repository under `~/.config/rex-ade/teams/`):
+
+1. **Project-level `team.md`** (`$REX_ADE_PROJECT_TEAM_FILE`, `<TeamsDir>/<projectKey>.md`) — **default**. Shared and automatically reused by every new task tab opened in this project.
+2. **Session/task-level `team.md`** (`$REX_ADE_TASK_TEAM_FILE`, `<TeamsDir>/<projectKey>--<taskID>.md`) — **optional per-tab override**.
+
+### Resolution & Editing Priority (Always Follow)
+- **Reading / spawning / workflow board**: if the session-level `team.md` exists, it takes precedence; otherwise the project-level `team.md` is used.
+- **Modifying `team.md`**: if the session-level `team.md` already exists for this tab, edit the session-level file; otherwise edit the project-level file.
+- **When neither file exists**: default to creating and editing the **project-level** `team.md` (`$REX_ADE_PROJECT_TEAM_FILE`) so future tasks in this project can reuse the team directly.
+- **Only create a session-level `team.md` when the user explicitly asks** for a separate team just for the current task/session (write `$REX_ADE_TASK_TEAM_FILE` or pass `--scope session` to `rex-ade team ...`).
+
+### Environment Variables
+- `$REX_ADE_TEAM_FILE`: effective `team.md` path at pane startup (session-level if present, otherwise project-level default).
+- `$REX_ADE_PROJECT_TEAM_FILE`: project-level `team.md` path.
+- `$REX_ADE_TASK_TEAM_FILE`: session/task-level `team.md` override path for this tab.
+- `$REX_ADE_TEAM_SCOPE`: active scope at startup (`project` or `session`).
+- `$REX_ADE_REPOS`: comma-separated relative repo paths in this workspace.
+- `$REX_ADE_ROLE`: your role name (without `@`).
+
+> Note: If a session-level `team.md` is created mid-session after startup, `rex-ade spawn`, `rex-ade team ...`, and `rex-ade board` dynamically switch to the session-level file automatically—run `rex-ade team path` whenever you want to confirm the currently active target path.
+
+## When to Create or Update a Team
+- **Existing project team**: When a project-level `team.md` already exists, `rex-ade start` loads it automatically. Reuse its defined roles directly with `rex-ade spawn @role`, or update it when the user asks to change the team.
+- **Simple tasks (no team yet)**: Handle the request directly as `@lead` without creating a `team.md` or spawning teammates.
+- **User-specified team**: Translate the user's requested roles, agent CLIs/models, repo ownership, or workflow edges into `team.md`, validate it, and spawn the requested teammates. Target the **project-level** file by default; target the **session-level** file (`--scope session` / `$REX_ADE_TASK_TEAM_FILE`) only if the user explicitly asks for a team scoped solely to this task/session (or if a session-level file already exists for this tab).
+- **Autonomous team design**: When a task is complex or naturally splits across distinct concerns (e.g., backend + frontend, implementation + independent review, investigation + fix + tests) and no team exists yet, design a minimal, focused team (typically 1–3 roles), author the project-level `team.md` (unless the user asked for a session-only team), validate it, and coordinate the work.
 
 ## Tab Conversation Rules
 
@@ -25,16 +47,22 @@ The lead and spawned members are equal peers in this tab. Start only the roles y
 4. **Restrict `rex-ade say`:** Use `rex-ade say` only when 2+ active teammates need a shared technical decision or interface update—never when only 1 teammate is present and never for meta-announcements.
 
 ## 1. Check Available Harnesses & Workspace
-Before authoring or updating `$REX_ADE_TEAM_FILE`:
+Before authoring or updating `team.md`:
 1. Check which agent CLIs are actually installed on this machine:
    ```bash
    rex-ade doctor --json
    ```
    Only reference harnesses where `"Installed": true`.
-2. Check `$REX_ADE_REPOS` (comma-separated relative repo paths). In a multi-repo workspace (e.g., `backend,frontend`), you may assign a member a specific `repo:` directory so it starts directly in that repo (and isolates worktrees per repo when `worktree: isolated`).
+2. Check which `team.md` is active (`session` if it exists, else `project`):
+   ```bash
+   rex-ade team path
+   rex-ade team path --scope project
+   rex-ade team path --scope session
+   ```
+3. Check `$REX_ADE_REPOS` (comma-separated relative repo paths). In a multi-repo workspace (e.g., `backend,frontend`), you may assign a member a specific `repo:` directory so it starts directly in that repo (and isolates worktrees per repo when `worktree: isolated`).
 
-## 2. Author or Update Per-Task `team.md`
-Write `$REX_ADE_TEAM_FILE` directly using YAML frontmatter + a Markdown collaboration protocol body. Match `lead:` to `$REX_ADE_ROLE` (usually `lead` on a blank tab):
+## 2. Author or Update `team.md`
+Write to the active target file (`$(rex-ade team path)` — `$REX_ADE_TASK_TEAM_FILE` if a session override exists or was explicitly requested; otherwise `$REX_ADE_PROJECT_TEAM_FILE`) using YAML frontmatter + a Markdown collaboration protocol body. Match `lead:` to `$REX_ADE_ROLE` (usually `lead` on a blank tab):
 
 ```markdown
 ---
@@ -77,11 +105,11 @@ workflow:
 ---
 
 # Collaboration Protocol
-- Describe task-specific ownership, file boundaries, verification commands, and handoff rules here.
+- Describe ownership, file boundaries, verification commands, and handoff rules here.
 ```
 
 Field constraints:
-- `layout.board`: optional bool (default `true`); controls whether the leftmost `workflow` pane is shown when launched with `--team`.
+- `layout.board`: optional bool (default `true`); controls whether the leftmost `workflow` pane is shown when launched with an existing `team.md`.
 - `layout.board_ratio`: optional int `10..45` (default `16`); width percentage of the leftmost `workflow` sidebar.
 - `layout.max_panes`: optional int `1..12` (default `3`); max concurrent non-lead worker panes.
 - `harness`: must be an installed harness from `rex-ade doctor --json` (`codex`, `claude`, `agy`, `dsh`, `opencode`, `pi`).
@@ -95,19 +123,22 @@ Field constraints:
 - `workflow`: optional list of collaboration edges rendered live in the leftmost `workflow` pane (`"from -> to: label"`, `"a <-> b: label"`, or structured `from`/`to`/`label`/`bidirectional`). Endpoints must be `user`, `all` (target only, directed only), or a defined member name; self-loops are rejected.
 
 ### Validate (Required Before Spawning)
-Always validate after writing or editing `$REX_ADE_TEAM_FILE` (this checks schema + installed harnesses and records a rollback snapshot):
+Always validate after writing or editing `team.md` (this checks schema + installed harnesses and records a rollback snapshot):
 ```bash
-rex-ade team validate
+rex-ade team validate                  # validates session override if present, else project team
+rex-ade team validate --scope project  # validate project-level team.md explicitly
+rex-ade team validate --scope session  # validate session-level team.md explicitly
 ```
-The leftmost `workflow` sidebar watches `$REX_ADE_TEAM_FILE` and refreshes automatically.
+The leftmost `workflow` sidebar watches both project-level and session-level `team.md` files and refreshes automatically.
 
 ### Incremental Updates
-To add, update, or remove a single member without rewriting the whole file (bootstrapping a minimal lead-only file if `$REX_ADE_TEAM_FILE` does not exist yet):
+To add, update, or remove a single member without rewriting the whole file (follows session > project priority; when neither exists, bootstraps a minimal lead-only **project-level** file by default, or **session-level** with `--scope session`):
 ```bash
 rex-ade team member set @reviewer --harness codex --model default --reasoning xhigh --permission full --readonly --role "Edge-case review"
+rex-ade team member set @qa --harness claude --model default --scope session --role "Session-only QA"
 rex-ade team member rm @reviewer
 ```
-To inspect or roll back revisions:
+To inspect or roll back revisions (also accepts `--scope project|session` or `--file <path>`):
 ```bash
 rex-ade team history
 rex-ade team undo
@@ -115,7 +146,7 @@ rex-ade team undo
 
 ## 3. Spawn & Message Members (Zero Polling)
 - Check `rex-ade status` first to see who is already active in this tab. Reuse live teammates and do not duplicate roles.
-- Spawn only the roles you need into the sidebar slot pool:
+- Spawn only the roles you need into the sidebar slot pool (dynamically resolves session override > project team):
   ```bash
   rex-ade spawn @api_dev
   rex-ade spawn @reviewer --reasoning xhigh
@@ -137,4 +168,4 @@ rex-ade team undo
 Use the returned alias. In a managed worker, run `rex-ade accept`, then `rex-ade progress "summary"` or `rex-ade blocked "reason"`. Send your result before running `rex-ade complete "result and checks"` or `rex-ade fail "reason"`. Inspect results with `rex-ade history`. Never resubmit uncertain input without checking the pane.
 
 ## 5. Task Management & Resume
-Each task tab is persisted in `registry.json` with its isolated `team_file`, layout snapshot, and linked native agent session IDs. Users can list tasks with `rex-ade tasks`, inspect bound sessions and `team_file` with `rex-ade task show <task>`, rename/archive/delete with `rex-ade task rename|archive|delete`, and reopen a closed tab with `rex-ade resume [task]` (automatically restoring the layout and resuming each agent's chat session where supported).
+Each task tab is persisted in `registry.json` with its session-level `team_file` binding, layout snapshot, and linked native agent session IDs. Users can list tasks with `rex-ade tasks`, inspect bound sessions and active team scope with `rex-ade task show <task>`, rename/archive/delete with `rex-ade task rename|archive|delete`, and reopen a closed tab with `rex-ade resume [task]` (automatically restoring the layout and resuming each agent's chat session where supported).

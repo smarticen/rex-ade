@@ -14,6 +14,7 @@ import (
 	"github.com/smarticen/rex-ade/internal/layout"
 	"github.com/smarticen/rex-ade/internal/session"
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/team"
 	"github.com/smarticen/rex-ade/internal/tui"
 )
 
@@ -87,6 +88,7 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 			}
 			pickRes, pickErr := tui.RunTaskPicker(tui.PickerOptions{
 				Tasks:        tasks,
+				Paths:        paths,
 				ProjectRoot:  projectRoot,
 				InitialScope: initialScope,
 				OnRename: func(taskID, newName string) (*state.Task, error) {
@@ -275,12 +277,24 @@ func cmdTaskShow(sched *layout.Scheduler, args []string) {
 		fmt.Printf("WorkDir   : %s\n", cp.WorkDir)
 	}
 	fmt.Printf("Rex       : session=%s window=%s\n", cp.SessionID, cp.WindowID)
-	if cp.TeamFile != "" {
+	projectKey := cp.Project
+	if projectKey == "" && cp.Root != "" {
+		projectKey = config.ProjectKey(cp.Root)
+	}
+	if resolved, rErr := team.Resolve(team.ResolveOptions{
+		Paths:        sched.Paths,
+		ProjectKey:   projectKey,
+		TaskID:       cp.ID,
+		TaskTeamFile: cp.TeamFile,
+	}); rErr == nil && resolved.Path != "" {
 		teamState := "blank"
-		if _, err := os.Stat(cp.TeamFile); err == nil {
-			teamState = "exists"
+		if resolved.Exists {
+			teamState = string(resolved.Scope)
 		}
-		fmt.Printf("TeamFile  : %s [%s]\n", cp.TeamFile, teamState)
+		fmt.Printf("TeamFile  : %s [%s]\n", resolved.Path, teamState)
+		if resolved.SessionPath != "" && resolved.SessionPath != resolved.Path {
+			fmt.Printf("SessionTF : %s [not created]\n", resolved.SessionPath)
+		}
 	}
 	fmt.Printf("Layout    : board=%t (ratio=%d%%) keep_shell=%t\n", cp.Layout.ShowBoard, cp.Layout.BoardRatio, cp.Layout.KeepShell)
 	fmt.Printf("Updated   : %s\n", cp.UpdatedAt.Local().Format(time.RFC3339))
