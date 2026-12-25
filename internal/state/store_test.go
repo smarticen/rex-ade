@@ -142,4 +142,3 @@ func TestBindAgentSession(t *testing.T) {
 			reg.Agents["blk-1"].AgentSessionID, reg.Tasks["t1"].Panes[0].AgentSessionID)
 	}
 }
-
