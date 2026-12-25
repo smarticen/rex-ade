@@ -115,27 +115,17 @@ func Collect(opts CollectOptions) Snapshot {
 		root = resolved
 	}
 
-	teamFile := opts.TeamFile
-	if teamFile == "" && root != "" && opts.Paths.TeamsDir != "" {
-		teamFile = opts.Paths.TeamFilePath(root)
-	}
-
 	snap := Snapshot{
 		ProjectName: filepath.Base(root),
 		Root:        root,
 		SessionID:   opts.SessionID,
 		WindowID:    opts.WindowID,
 		TaskSlug:    opts.TaskSlug,
-		TeamFile:    teamFile,
 		UpdatedAt:   nowFn(),
 	}
 	if snap.ProjectName == "" || snap.ProjectName == "." || snap.ProjectName == string(filepath.Separator) {
 		snap.ProjectName = "workspace"
 	}
-
-	roster, source, teamErr := loadBoardTeam(teamFile, opts.Registry)
-	snap.TeamSource = source
-	snap.TeamError = teamErr
 
 	var tabAgents []*state.Agent
 	agentByID := map[string]*state.Agent{}
@@ -174,6 +164,16 @@ func Collect(opts CollectOptions) Snapshot {
 			reg.Close()
 		}
 	}
+
+	teamFile := opts.TeamFile
+	if teamFile == "" && activeTask != nil && activeTask.TeamFile != "" {
+		teamFile = activeTask.TeamFile
+	}
+	snap.TeamFile = teamFile
+
+	roster, source, teamErr := loadBoardTeam(teamFile)
+	snap.TeamSource = source
+	snap.TeamError = teamErr
 
 	if snap.TaskSlug == "" {
 		if activeTask != nil && activeTask.DisplayName() != "" {
@@ -258,7 +258,13 @@ func Collect(opts CollectOptions) Snapshot {
 	for _, a := range tabAgents {
 		name := strings.TrimPrefix(a.Alias, "@")
 		base := baseMemberName(name, roster.Members)
-		def := roster.Members[base]
+		def, found := roster.Members[base]
+		if !found && a.Lead && roster.Lead != "" {
+			if leadDef, ok := roster.Members[roster.Lead]; ok {
+				def = leadDef
+				activeByBase[strings.ToLower(roster.Lead)] = true
+			}
+		}
 		ms := MemberStatus{
 			Name:      name,
 			Alias:     a.Alias,
@@ -294,18 +300,20 @@ func Collect(opts CollectOptions) Snapshot {
 		snap.ActiveCount = len(activeMembers)
 		snap.TotalCount = len(activeMembers)
 	} else {
-		if def, ok := roster.Members[roster.Lead]; ok {
-			snap.Members = []MemberStatus{{
-				Name:      roster.Lead,
-				Alias:     "@" + roster.Lead,
-				Lead:      true,
-				Active:    false,
-				Harness:   def.Harness,
-				Repo:      def.Repo,
-				Readonly:  def.Readonly,
-				Role:      def.Role,
-				Lifecycle: def.Lifecycle,
-			}}
+		if source == "team.md" {
+			if def, ok := roster.Members[roster.Lead]; ok {
+				snap.Members = []MemberStatus{{
+					Name:      roster.Lead,
+					Alias:     "@" + roster.Lead,
+					Lead:      true,
+					Active:    false,
+					Harness:   def.Harness,
+					Repo:      def.Repo,
+					Readonly:  def.Readonly,
+					Role:      def.Role,
+					Lifecycle: def.Lifecycle,
+				}}
+			}
 		}
 		snap.ActiveCount = 0
 		snap.TotalCount = len(snap.Members)
@@ -362,8 +370,12 @@ func Collect(opts CollectOptions) Snapshot {
 	snap.Recent = recent
 
 	// Build workflow edges annotated with active & recent flags.
-	steps, inferred := roster.EffectiveWorkflow()
-	snap.WorkflowInferred = inferred
+	var steps []team.WorkflowStep
+	if source == "team.md" {
+		var inferred bool
+		steps, inferred = roster.EffectiveWorkflow()
+		snap.WorkflowInferred = inferred
+	}
 
 	var latestFrom, latestTo string
 	if len(recent) > 0 {
@@ -445,7 +457,7 @@ func Collect(opts CollectOptions) Snapshot {
 		}
 	}
 
-	if len(snap.Workflow) == 0 && leadName != "" {
+	if source == "team.md" && len(snap.Workflow) == 0 && leadName != "" {
 		snap.Workflow = append(snap.Workflow, WorkflowEdge{
 			From:   "user",
 			To:     leadName,
@@ -575,43 +587,22 @@ func baseMemberName(name string, members map[string]team.Member) string {
 	return name
 }
 
-func loadBoardTeam(teamFile string, reg *config.HarnessRegistry) (*team.Team, string, string) {
-	if teamFile != "" {
-		if _, err := os.Stat(teamFile); err == nil {
-			tm, parseErr := team.Load(teamFile)
-			if parseErr == nil {
-				return tm, "team.md", ""
-			}
-			fallback := fallbackTeam(reg)
-			return fallback, "error", parseErr.Error()
+func loadBoardTeam(teamFile string) (*team.Team, string, string) {
+	empty := &team.Team{Members: map[string]team.Member{}}
+	if teamFile == "" {
+		return empty, "blank", ""
+	}
+	if _, err := os.Stat(teamFile); err != nil {
+		if os.IsNotExist(err) {
+			return empty, "blank", ""
 		}
+		return empty, "error", err.Error()
 	}
-	return fallbackTeam(reg), "default", ""
-}
-
-func fallbackTeam(reg *config.HarnessRegistry) *team.Team {
-	if reg != nil {
-		if tm, err := team.DefaultTeam(reg); err == nil {
-			return tm
-		}
+	tm, parseErr := team.Load(teamFile)
+	if parseErr != nil {
+		return empty, "error", parseErr.Error()
 	}
-	return &team.Team{
-		Version: 1,
-		Layout:  team.LayoutConfig{Mode: "sidebar", MaxPanes: 3, BoardRatio: 16},
-		Lead:    "architect",
-		Members: map[string]team.Member{
-			"architect": {Name: "architect", Harness: "agent", Role: "Coordinator"},
-			"coder":     {Name: "coder", Harness: "agent", Role: "Implementation"},
-			"reviewer":  {Name: "reviewer", Harness: "agent", Readonly: true, Role: "Code review"},
-		},
-		Workflow: []team.WorkflowStep{
-			{From: "user", To: "architect", Label: "requirements & delivery"},
-			{From: "architect", To: "coder", Label: "assign & scope"},
-			{From: "architect", To: "reviewer", Label: "review criteria"},
-			{From: "coder", To: "reviewer", Bidirectional: true, Label: "discuss & review"},
-			{From: "reviewer", To: "architect", Label: "review verdict"},
-		},
-	}
+	return tm, "team.md", ""
 }
 
 func detectGitBranch(dir string) string {

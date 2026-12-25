@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -87,6 +88,12 @@ func Run(ctx context.Context, opts RunOptions) error {
 			if opts.Collect.Paths.TeamsDir != "" {
 				_ = os.MkdirAll(opts.Collect.Paths.TeamsDir, 0o755)
 				_ = watcher.Add(opts.Collect.Paths.TeamsDir)
+			}
+			if opts.Collect.TeamFile != "" {
+				tfDir := filepath.Dir(opts.Collect.TeamFile)
+				if info, statErr := os.Stat(tfDir); statErr == nil && info.IsDir() {
+					_ = watcher.Add(tfDir)
+				}
 			}
 			eventCh = watcher.Events
 			errCh = watcher.Errors

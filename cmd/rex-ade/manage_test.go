@@ -1,9 +1,9 @@
 package main
 
 import (
-	"bytes"
+	"errors"
 	"flag"
-	"strings"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -80,7 +80,7 @@ func TestCloseTaskByNameUpdatesTaskStatus(t *testing.T) {
 	}
 }
 
-func TestPromptPickTaskAndFilter(t *testing.T) {
+func TestFilterResumableTasks(t *testing.T) {
 	tasks := []*state.Task{
 		{ID: "t1", Name: "auth", Root: "/projA", Status: state.TaskStatusClosed, Panes: []state.TaskPane{{Alias: "@a", AgentSessionID: "s1"}}},
 		{ID: "t2", Name: "ui", Root: "/projB", Status: state.TaskStatusClosed, Panes: []state.TaskPane{{Alias: "@b"}}},
@@ -93,16 +93,6 @@ func TestPromptPickTaskAndFilter(t *testing.T) {
 	all := filterResumableTasks(tasks, "/projA", true)
 	if len(all) != 2 {
 		t.Fatalf("filterResumableTasks(all) = %+v", all)
-	}
-
-	var out bytes.Buffer
-	picked, err := promptPickTask(strings.NewReader("2\n"), &out, all)
-	if err != nil || picked.ID != "t2" {
-		t.Fatalf("promptPickTask(2) = %+v err=%v", picked, err)
-	}
-	pickedDefault, err := promptPickTask(strings.NewReader("\n"), &out, all)
-	if err != nil || pickedDefault.ID != "t1" {
-		t.Fatalf("promptPickTask(empty) = %+v err=%v", pickedDefault, err)
 	}
 }
 
@@ -144,6 +134,100 @@ func TestCaptureEnvSession(t *testing.T) {
 	}
 	if got := reg.Tasks["t1"].Panes[0].AgentSessionID; got != "01a2a7a5-env1-77a3-8dc7-000000000099" {
 		t.Fatalf("TaskPane.AgentSessionID = %q, want CODEX_THREAD_ID", got)
+	}
+}
+
+func TestResolveTaskTeamFileAndBootstrap(t *testing.T) {
+	root := t.TempDir()
+	paths := config.NewPaths(root+"/cfg", root+"/state")
+	client := rex.NewMockClient()
+	ses, _ := client.CreateSession("proj", root)
+	win, blk, _ := client.CreateWindow(ses.ID, "task:t1", root, nil, nil)
+
+	taskTeamFile := paths.TaskTeamFilePath("proj-abc123", "t1")
+	reg, err := state.Open(paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	reg.Tasks["t1"] = &state.Task{
+		ID: "t1", Project: "proj-abc123", Root: root, TeamFile: taskTeamFile,
+		SessionID: ses.ID, WindowID: win.ID, Status: state.TaskStatusActive,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := reg.Save(); err != nil {
+		reg.Close()
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	// Without env or block, returns error instead of fabricating a project-wide path.
+	t.Setenv("REX_ADE_TEAM_FILE", "")
+	t.Setenv("REX_BLOCK", "")
+	if _, _, err := resolveTaskTeamFile(client, paths, ""); err == nil {
+		t.Fatal("expected error when no task team context is present")
+	}
+
+	// Falls back to active tab's Task.TeamFile via REX_BLOCK.
+	t.Setenv("REX_BLOCK", blk.ID)
+	key, file, err := resolveTaskTeamFile(client, paths, "")
+	if err != nil || file != taskTeamFile || key != "proj-abc123--t1" {
+		t.Fatalf("unexpected task team resolution: key=%q file=%q err=%v", key, file, err)
+	}
+
+	// REX_ADE_TEAM_FILE takes precedence over block lookup.
+	envFile := filepath.Join(root, "override.md")
+	t.Setenv("REX_ADE_TEAM_FILE", envFile)
+	_, file, err = resolveTaskTeamFile(client, paths, "")
+	if err != nil || file != envFile {
+		t.Fatalf("expected REX_ADE_TEAM_FILE override %q, got %q err=%v", envFile, file, err)
+	}
+
+	// loadOrBootstrapTeam creates a minimal lead-only team with no default coder/reviewer.
+	hReg, err := config.LoadHarnessRegistry("", func(bin string) (string, error) {
+		if bin == "codex" {
+			return "/usr/local/bin/codex", nil
+		}
+		return "", errors.New("not found")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm, err := loadOrBootstrapTeam(filepath.Join(root, "missing.md"), "lead", hReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tm.Lead != "lead" || len(tm.Members) != 1 || tm.Members["lead"].Harness != "codex" || tm.Members["lead"].Model != "default" {
+		t.Fatalf("unexpected bootstrapped lead-only team: %+v", tm)
+	}
+}
+
+func TestFilterTaskListDefaultsAndFlags(t *testing.T) {
+	tasks := []*state.Task{
+		{ID: "a-active", Root: "/projA", Status: state.TaskStatusActive},
+		{ID: "a-closed", Root: "/projA", Status: state.TaskStatusClosed},
+		{ID: "b-closed", Root: "/projB", Status: state.TaskStatusClosed},
+		{ID: "b-arch", Root: "/projB", Status: state.TaskStatusArchived},
+	}
+
+	gotDefault := filterTaskList(tasks, "/projA", false, false, "")
+	if len(gotDefault) != 3 {
+		t.Fatalf("default filterTaskList expected 3 non-archived across projects, got %+v", gotDefault)
+	}
+
+	gotHere := filterTaskList(tasks, "/projA", true, false, "")
+	if len(gotHere) != 2 || gotHere[0].ID != "a-active" || gotHere[1].ID != "a-closed" {
+		t.Fatalf("--here filterTaskList expected 2 tasks in /projA, got %+v", gotHere)
+	}
+
+	gotAll := filterTaskList(tasks, "/projA", false, true, "")
+	if len(gotAll) != 4 {
+		t.Fatalf("--all filterTaskList expected 4 tasks including archived, got %+v", gotAll)
+	}
+
+	gotArchivedOnly := filterTaskList(tasks, "/projA", false, false, "archived")
+	if len(gotArchivedOnly) != 1 || gotArchivedOnly[0].ID != "b-arch" {
+		t.Fatalf("--status archived expected b-arch, got %+v", gotArchivedOnly)
 	}
 }
 

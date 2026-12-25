@@ -2,10 +2,10 @@
 
 [English](README.md) · [使用指南](docs/usage.md) · [架构](docs/architecture.md) · [参与贡献](CONTRIBUTING.md) · [安全说明](SECURITY.md) · [MIT](LICENSE)
 
-在一个 [Rex](https://www.superlogical.com/rex/docs) 标签页里，让多个本地编程 Agent 像群聊成员一样协作。你只需要启动协调者，描述需求。最左侧窄窗格会实时展示当前项目仓库、标签页成员以及 `team.md` 规定的协作流程；成员可以直接商量接口、报告进度、互相审查，交付后留在原窗格继续下一轮。
+在一个 [Rex](https://www.superlogical.com/rex/docs) 标签页里，让多个本地编程 Agent 像群聊成员一样协作。没有默认团队——每个新开启的任务标签页都是一个**空白群聊**，只启动默认主控 Agent（`@lead`，优先使用 `codex`），并附带动态 [Skill](skill/SKILL.md)。主控可以直接处理简单任务，也可以在复杂任务中自行设计团队，或按你的要求为当前任务编写独立的 `team.md` 并拉起成员协作。
 
 > [!WARNING]
-> 默认团队请求全权限。Codex 会跳过审批并关闭沙箱，Claude Code 和 Antigravity 会跳过权限确认。审查角色也可能写入文件。请只在可信项目中使用，或在启动前[配置受限权限](docs/usage.md)。
+> 默认主控请求全权限。Codex 会跳过审批并关闭沙箱，Claude Code 和 Antigravity 会跳过权限确认。审查角色也可能写入文件。请只在可信项目中使用，或在启动前[配置受限权限](docs/usage.md)。
 
 ## 一键安装
 
@@ -42,26 +42,26 @@ rex-ade start
 
 标签页会自动形成清晰的三栏布局：
 
-- **最左侧窄侧边栏（`workflow`）**：实时运行 `rex-ade board`（默认宽度占比 `16%`），展示项目仓库与分支、**当前标签页已启动的活跃成员**（首次启动默认仅显示 `@architect`）、对应协作流程以及最近消息动态；成员被拉起后动态显示。
-- **中间主工作区（`@architect`）**：协调者启动并占据主要视野。原启动终端会在成功启动后自动关闭（传入 `--keep-shell` 可将其保留在最右侧）。
-- **右侧成员列**：由协调者拉起的队友在 `@architect` 右侧展开，形成 `[ workflow 侧边栏 | @architect（居中主区） | 成员列 ]`，同时保持左侧栏窄宽度。
+- **最左侧窄侧边栏（`workflow`）**：实时运行 `rex-ade board`（默认宽度占比 `16%`），展示项目仓库与分支、**当前标签页已启动的活跃成员**（新开空白标签页仅显示 `@lead` 和 `(no team.md yet)`）。一旦 `@lead` 编写并校验当前任务的 `team.md`，流程与成员会实时刷新。
+- **中间主工作区（`@lead`）**：默认启动主控 Agent（优先 `codex`），内嵌动态团队编排 Skill。原启动终端会在成功启动后自动关闭（传入 `--keep-shell` 可将其保留在最右侧）。
+- **右侧成员列**：由 `@lead` 拉起的队友在 `@lead` 右侧展开，形成 `[ workflow 侧边栏 | @lead（居中主区） | 成员列 ]`，同时保持左侧栏窄宽度。
 
 常用可选参数：
 
 ```sh
-rex-ade start @coder @reviewer      # 同时启动指定成员
-rex-ade start --name auth-fix       # 为当前任务命名，便于后续管理与恢复
-rex-ade start --board-ratio 18      # 调整最左侧流程侧边栏宽度占比（10..45%，默认 16）
-rex-ade start --keep-shell          # 在最右侧保留原启动终端窗格
-rex-ade start --no-board            # 跳过打开最左侧流程侧边栏
+rex-ade start --team /path/to/team.md @api_dev   # 显式传入团队文件并预启动成员
+rex-ade start --name auth-fix                    # 为当前任务命名，便于后续管理与恢复
+rex-ade start --board-ratio 18                   # 调整最左侧流程侧边栏宽度占比（10..45%，默认 16）
+rex-ade start --keep-shell                       # 在最右侧保留原启动终端窗格
+rex-ade start --no-board                         # 跳过打开最左侧流程侧边栏
 ```
 
 不小心手动关闭了标签页？可以直接管理任务并原样恢复布局和 Agent 会话：
 
 ```sh
-rex-ade resume                      # 恢复最近关闭的任务（多个时交互式选择）
+rex-ade resume                      # 打开交互式任务选择器（支持方向键、鼠标点击/滚轮、搜索过滤、预览与重命名/归档/删除）
 rex-ade resume auth-fix             # 按名称或 ID 恢复原布局并重连各 Agent 会话
-rex-ade tasks                       # 查看任务列表、状态、窗格数与已关联会话数
+rex-ade tasks                       # 查看全部项目未归档任务（--here 仅当前目录，--all 含已归档）
 rex-ade task show auth-fix          # 查看布局快照及每个成员关联的 Agent Session ID
 rex-ade task rename auth-fix v2     # 重命名任务
 rex-ade task archive auth-fix       # 归档已完成的任务
@@ -70,15 +70,19 @@ rex-ade task delete auth-fix        # 删除任务记录
 
 `rex-ade resume` 会智能选择打开方式：在空标签页内运行时原地恢复（类似 `rex-ade start`），在已有团队的标签页或 Rex 外运行时自动在对应项目 Session 中新建标签页恢复（可用 `--here` / `--new-tab` 显式指定）。默认只恢复关闭标签页前仍存活的窗格（传入 `--all-panes` 可同时拉起更早单独关闭的成员），并自动关联恢复 Claude Code（`--session-id`/`--resume`）、Codex（`codex resume`）、Pi（`--session`）、OpenCode（`-s`）和 Antigravity（`--resume`）的会话聊天；若某个窗格尚未产生对话记录，会自动降级为新会话启动而不阻塞恢复。
 
-直接输入你的需求：
+直接描述需求即可——你可以要求 `@lead` 按你的说明组建团队，也可以直接丢给它复杂任务让它自己根据 Skill 组建：
 
-> 给费用汇总工具增加只统计正金额的选项。请让开发和审查成员直接确认边界条件，你补回归测试并验收。
+> 帮我做一个跨仓库的取消订单功能。请按 `backend` 开发、`frontend` 开发和只读评审三个角色创建团队，让它们直接商量接口边界并跑完测试。
 
 下一轮可以在同一标签页继续追加需求，复用原团队上下文。
 
-## 协作流程规范（`team.md`）
+## 按任务动态编写 `team.md`
 
-运行 `rex-ade team init`、`rex-ade team edit` 和 `rex-ade team validate` 自定义成员、子仓库、面板宽度与协作流向：
+项目不再有默认团队或全局共享的 `team.md`。每个任务标签页拥有独立的 `$REX_ADE_TEAM_FILE`（`~/.config/rex-ade/teams/<project>--<task>.md`），只在需要多人协作时由 `@lead` 按需编写，不会污染其他标签页：
+
+- 使用 `rex-ade team path`、`rex-ade team edit`、`rex-ade team validate`、`rex-ade team member set|rm`、`rex-ade team history` 和 `rex-ade team undo` 查看、修改、校验或回滚当前标签页的团队文件（在标签页外可加 `--file <path>`）。
+
+`@lead` 按任务编写的 `team.md` 示例：
 
 ```yaml
 ---
@@ -87,42 +91,41 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
-  board_ratio: 16          # 设为 board: false 可默认关闭流程窗格
-lead: architect
+  board_ratio: 16          # 通过 --team 启动时，设为 board: false 可关闭流程窗格
+lead: lead
 members:
-  architect:
+  lead:
     harness: codex
-    model: gpt-5.3-codex
+    model: default
     reasoning: high
     permission: full
     lifecycle: teammate
     role: 主控架构师与任务调度者
-  coder:
+  api_dev:
     harness: claude
-    model: claude-sonnet-4-6
+    model: default
     reasoning: medium
     permission: full
-    lifecycle: ephemeral
+    lifecycle: teammate
     repo: backend          # 多仓库工作区可选子仓库路径
     role: 功能实现与单元测试
   reviewer:
     harness: codex
-    model: gpt-5.3-codex
+    model: default
     reasoning: xhigh
     permission: full
-    lifecycle: ephemeral
+    lifecycle: teammate
     readonly: true
     role: 代码评审与边界问题审计
 workflow:
-  - "user -> architect: requirements & delivery"
-  - "architect -> coder: assign & scope"
-  - "architect -> reviewer: review criteria"
-  - "coder <-> reviewer: discuss & review"
-  - "reviewer -> architect: review verdict"
+  - "user -> lead: requirements & delivery"
+  - "lead -> api_dev: assign & scope"
+  - "api_dev <-> reviewer: discuss & review"
+  - "reviewer -> lead: review verdict"
 ---
 ```
 
-`workflow:` 支持简洁箭头语法（`->`、`<->`、`→`、`↔`，可选 `: label` 或 `| label` 说明）以及结构化字段（`from`、`to`、`label`/`via`/`note`、`bidirectional`/`mode`）。省略 `workflow:` 时，`rex-ade board` 会根据 `lead` 和 `members` 自动推导默认协作流。
+`workflow:` 支持简洁箭头语法（`->`、`<->`、`→`、`↔`，可选 `: label` 或 `| label` 说明）以及结构化字段（`from`、`to`、`label`/`via`/`note`、`bidirectional`/`mode`）。若已编写的 `team.md` 省略了 `workflow:`，`rex-ade board` 会从 `lead` 到各成员自动推导基础协作流。
 
 ## 协作方式
 

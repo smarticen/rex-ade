@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -64,6 +65,7 @@ permission_full = "--yolo"
 	reg, err := LoadHarnessRegistry(cfgPath, fakeLookPath(map[string]string{
 		"codex":    "/usr/local/bin/codex",
 		"claude":   "/usr/local/bin/claude",
+		"agy":      "/usr/local/bin/agy",
 		"dsh":      "/usr/local/bin/dsh",
 		"opencode": "/usr/local/bin/opencode",
 	}))
@@ -98,6 +100,34 @@ permission_full = "--yolo"
 	wantClaudeFull := []string{"claude", "--model", "claude-sonnet-4-6", "--effort", "medium", "--dangerously-skip-permissions"}
 	if !reflect.DeepEqual(claudeFull, wantClaudeFull) {
 		t.Fatalf("claude full = %v, want %v", claudeFull, wantClaudeFull)
+	}
+
+	// Agy uses --effort, --mode plan/auto, and omits --model for default
+	agyFull, err := reg.BuildCommand("agy", "", "high", "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAgyFull := []string{"agy", "--effort", "high", "--dangerously-skip-permissions"}
+	if !reflect.DeepEqual(agyFull, wantAgyFull) {
+		t.Fatalf("agy full = %v, want %v", agyFull, wantAgyFull)
+	}
+
+	agyAuto, err := reg.BuildCommand("agy", "gemini-4-neon-high", "medium", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAgyAuto := []string{"agy", "--model", "gemini-4-neon-high", "--effort", "medium", "--mode", "auto"}
+	if !reflect.DeepEqual(agyAuto, wantAgyAuto) {
+		t.Fatalf("agy auto = %v, want %v", agyAuto, wantAgyAuto)
+	}
+
+	agyReadonly, err := reg.BuildCommand("agy", "default", "low", "readonly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAgyReadonly := []string{"agy", "--effort", "low", "--mode", "plan"}
+	if !reflect.DeepEqual(agyReadonly, wantAgyReadonly) {
+		t.Fatalf("agy readonly = %v, want %v", agyReadonly, wantAgyReadonly)
 	}
 
 	// Custom TOML permission_full on dsh
@@ -355,7 +385,7 @@ resume_flag = "--continue-id {session_id}"
 		Harness: "agy", Model: "gemini-3-pro", Reasoning: "high", Permission: "full",
 		SessionID: "conv_123", Resume: true,
 	})
-	if err != nil || !reflect.DeepEqual(agyResume, []string{"agy", "--resume", "conv_123", "--model", "gemini-3-pro", "--reasoning", "high", "--dangerously-skip-permissions"}) {
+	if err != nil || !reflect.DeepEqual(agyResume, []string{"agy", "--resume", "conv_123", "--model", "gemini-3-pro", "--effort", "high", "--dangerously-skip-permissions"}) {
 		t.Fatalf("agy resume = %#v err=%v", agyResume, err)
 	}
 
@@ -421,5 +451,37 @@ steer = true
 	}
 	if !reg.SupportsSteer("opencode") {
 		t.Fatal("expected TOML steer=true to enable opencode")
+	}
+}
+
+func TestLoadHarnessRegistryIgnoresPermissionError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX non-root permission test")
+	}
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "harnesses.toml")
+	if err := os.WriteFile(cfgPath, []byte("[harnesses.agy]\nreasoning_flag = \"--broken\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(cfgPath, 0o644)
+	})
+
+	reg, err := LoadHarnessRegistry(cfgPath, fakeLookPath(map[string]string{
+		"agy": "/usr/local/bin/agy",
+	}))
+	if err != nil {
+		t.Fatalf("expected unreadable harnesses.toml to fall back to built-ins, got %v", err)
+	}
+	argv, err := reg.BuildCommand("agy", "", "high", "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"agy", "--effort", "high", "--dangerously-skip-permissions"}
+	if !reflect.DeepEqual(argv, want) {
+		t.Fatalf("agy argv = %v, want %v", argv, want)
 	}
 }

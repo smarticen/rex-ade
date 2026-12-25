@@ -110,6 +110,8 @@ func (s *Scheduler) ReconcileTasks(sessionOpts session.DiscoverOptions) ([]*stat
 	// Probe Rex outside the registry lock.
 	rexAvailable := false
 	liveSessions := map[string]bool{}
+	liveWindowsBySession := map[string]map[string]bool{}
+	windowErrBySession := map[string]bool{}
 	liveBlocksByTask := map[string]map[string]bool{}
 	checkErrByTask := map[string]bool{}
 
@@ -121,6 +123,23 @@ func (s *Scheduler) ReconcileTasks(sessionOpts session.DiscoverOptions) ([]*stat
 			}
 			for _, chk := range checks {
 				if !liveSessions[chk.sessionID] {
+					liveBlocksByTask[chk.taskID] = nil
+					continue
+				}
+				wset, checked := liveWindowsBySession[chk.sessionID]
+				if !checked && !windowErrBySession[chk.sessionID] {
+					if wins, winErr := s.Client.ListWindows(chk.sessionID); winErr == nil {
+						wset = map[string]bool{}
+						for _, w := range wins {
+							wset[w.ID] = true
+						}
+						liveWindowsBySession[chk.sessionID] = wset
+					} else {
+						windowErrBySession[chk.sessionID] = true
+					}
+				}
+				if wset != nil && !wset[chk.windowID] {
+					// Window was closed while its session remained open.
 					liveBlocksByTask[chk.taskID] = nil
 					continue
 				}
@@ -476,7 +495,7 @@ func (s *Scheduler) ResumeTask(opts ResumeOptions) (ResumeResult, error) {
 		env := map[string]string{
 			"REX_ADE_ROOT":      rec.Root,
 			"REX_ADE_PROJECT":   rec.Key,
-			"REX_ADE_TEAM_FILE": firstNonEmptyStr(task.TeamFile, rec.TeamFile),
+			"REX_ADE_TEAM_FILE": firstNonEmptyStr(task.TeamFile, s.Paths.TaskTeamFilePath(rec.Key, task.ID)),
 			"REX_ADE_SKILL":     s.Paths.SkillFile,
 			"REX_ADE_REPOS":     strings.Join(rec.Repos, ","),
 			"REX_ADE_TASK":      task.ID,
@@ -505,9 +524,7 @@ func (s *Scheduler) ResumeTask(opts ResumeOptions) (ResumeResult, error) {
 					Resume:     true,
 				})
 				if err == nil {
-					if p.Permission == "collaborate" {
-						cmd = append(cmd, "--add-dir", s.Paths.StateDir)
-					}
+					cmd = appendHarnessAccessDirs(cmd, p.Harness, p.Permission, s.Paths)
 					pp.command = cmd
 					pp.agentSessionID = sid
 					pp.resumedChat = true
@@ -558,9 +575,7 @@ func (s *Scheduler) ResumeTask(opts ResumeOptions) (ResumeResult, error) {
 			if err != nil {
 				return ResumeResult{}, fmt.Errorf("build launch command for %s (%s): %w", p.Alias, p.Harness, err)
 			}
-			if p.Permission == "collaborate" {
-				cmd = append(cmd, "--add-dir", s.Paths.StateDir)
-			}
+			cmd = appendHarnessAccessDirs(cmd, p.Harness, p.Permission, s.Paths)
 			pp.command = cmd
 		}
 		planned = append(planned, pp)
@@ -816,6 +831,10 @@ func (s *Scheduler) spawnBoardBlock(sessionID, windowID, anchorID string, ratio 
 	for k, v := range env {
 		boardEnv[k] = v
 	}
+	boardCmd := []string{binary, "board", "--session", sessionID, "--window", windowID, "--root", root}
+	if tf := env["REX_ADE_TEAM_FILE"]; tf != "" {
+		boardCmd = append(boardCmd, "--team-file", tf)
+	}
 	return s.Client.SplitBlock(rex.SplitRequest{
 		SessionID:   sessionID,
 		WindowID:    windowID,
@@ -824,7 +843,7 @@ func (s *Scheduler) spawnBoardBlock(sessionID, windowID, anchorID string, ratio 
 		Ratio:       ratio,
 		Label:       label,
 		Cwd:         cwd,
-		Command:     []string{binary, "board", "--session", sessionID, "--window", windowID, "--root", root},
+		Command:     boardCmd,
 		Env:         boardEnv,
 		Focus:       false,
 	})

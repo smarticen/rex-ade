@@ -74,6 +74,7 @@ func main() {
 		boardRatio := fs.Int("board-ratio", 0, "width percentage of leftmost workflow pane (10..45, default 16)")
 		keepShell := fs.Bool("keep-shell", false, "keep the original launcher shell pane on the right")
 		taskName := fs.String("name", "", "optional friendly name for this task (for resume & task list)")
+		teamFile := fs.String("team", "", "optional team.md file to load instead of starting a blank group chat")
 		parseFlags(fs, args)
 		if err := ensureRuntimeAssets(paths); err != nil {
 			fatal(err)
@@ -90,6 +91,7 @@ func main() {
 			BoardRatio: *boardRatio,
 			KeepShell:  *keepShell,
 			TaskName:   *taskName,
+			TeamFile:   *teamFile,
 		})
 		for _, block := range started {
 			fmt.Printf("%s  %s\n", block.Label, block.ID)
@@ -177,7 +179,7 @@ func main() {
 			fatal(err)
 		}
 	case "team":
-		cmdTeam(paths, reg, args)
+		cmdTeam(client, paths, reg, args)
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -220,6 +222,7 @@ func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry
 	sessionID := fs.String("session", "", "Rex session ID")
 	windowID := fs.String("window", "", "Rex window/tab ID")
 	root := fs.String("root", "", "project root directory")
+	teamFile := fs.String("team-file", "", "optional per-task team.md path")
 	once := fs.Bool("once", false, "render once and exit")
 	asJSON := fs.Bool("json", false, "output snapshot as JSON")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
@@ -247,9 +250,9 @@ func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry
 			}
 		}
 	}
-	teamFile := ""
-	if *root == "" {
-		teamFile = os.Getenv("REX_ADE_TEAM_FILE")
+	tf := *teamFile
+	if tf == "" {
+		tf = os.Getenv("REX_ADE_TEAM_FILE")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -263,7 +266,7 @@ func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry
 			Root:      resolvedRoot,
 			SessionID: sid,
 			WindowID:  wid,
-			TeamFile:  teamFile,
+			TeamFile:  tf,
 			TaskSlug:  os.Getenv("REX_ADE_TASK"),
 		},
 		Out:      os.Stdout,
@@ -343,11 +346,7 @@ func cmdOpen(sched *layout.Scheduler, args []string) {
 	if len(res.Project.Repos) > 0 {
 		fmt.Printf("Repos        : %s\n", strings.Join(res.Project.Repos, ", "))
 	}
-	teamState := "not created yet (lead agent can author on demand)"
-	if res.TeamExists {
-		teamState = "ready"
-	}
-	fmt.Printf("Local team.md: %s [%s]\n", res.Project.TeamFile, teamState)
+	fmt.Println("Team mode    : blank group chat per task tab (per-task team.md authored on demand)")
 }
 
 func cmdTask(sched *layout.Scheduler, paths config.Paths, args []string) {
@@ -395,11 +394,7 @@ func cmdTask(sched *layout.Scheduler, paths config.Paths, args []string) {
 		}
 		fmt.Printf("Created task tab %s (%s) with lead %s (%s)\n", res.Window.Label, res.Window.ID, res.LeadBlock.Label, res.LeadBlock.ID)
 		fmt.Printf("Working dir : %s\n", res.WorkDir)
-		if res.ColdStart {
-			fmt.Printf("Team file   : %s (not created yet — lead agent has authoring skill)\n", openRes.Project.TeamFile)
-		} else {
-			fmt.Printf("Team file   : %s\n", openRes.Project.TeamFile)
-		}
+		fmt.Printf("Team file   : %s (blank group chat — lead agent authors on demand)\n", res.TeamFile)
 	case "close":
 		if len(args) < 2 {
 			fatal(fmt.Errorf("usage: rex-ade task close <task-or-window-id>"))
@@ -463,6 +458,7 @@ func cmdSpawn(sched *layout.Scheduler, paths config.Paths, args []string) {
 		WindowID:   wid,
 		WorkDir:    cwd,
 		TaskSlug:   os.Getenv("REX_ADE_TASK"),
+		TeamFile:   os.Getenv("REX_ADE_TEAM_FILE"),
 		Member:     member,
 		Model:      *model,
 		Reasoning:  *reasoning,
@@ -609,78 +605,115 @@ func cmdFlush(mb *mailbox.Manager, args []string) {
 	}
 }
 
-func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
+func resolveTaskTeamFile(client rex.Client, paths config.Paths, explicitFile string) (string, string, error) {
+	var file string
+	switch {
+	case strings.TrimSpace(explicitFile) != "":
+		abs, err := filepath.Abs(strings.TrimSpace(explicitFile))
+		if err != nil {
+			return "", "", err
+		}
+		file = abs
+	case os.Getenv("REX_ADE_TEAM_FILE") != "":
+		file = os.Getenv("REX_ADE_TEAM_FILE")
+	case os.Getenv("REX_BLOCK") != "" && client != nil:
+		cur, err := client.GetBlock(os.Getenv("REX_BLOCK"))
+		if err == nil && cur.WindowID != "" {
+			reg, openErr := state.Open(paths.StateDir)
+			if openErr == nil {
+				if task := reg.FindTaskByWindow(cur.SessionID, cur.WindowID); task != nil && task.TeamFile != "" {
+					file = task.TeamFile
+				}
+				reg.Close()
+			}
+		}
+	}
+	if file == "" {
+		return "", "", fmt.Errorf("no task team.md in current context; run inside a rex-ade task tab or pass --file <path>")
+	}
+	snapKey := config.SanitizeSlug(strings.TrimSuffix(filepath.Base(file), ".md"))
+	return snapKey, file, nil
+}
+
+func loadOrBootstrapTeam(file, leadName string, reg *config.HarnessRegistry) (*team.Team, error) {
+	tm, err := team.Load(file)
+	if err == nil {
+		return tm, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, err
+	}
+	leadName = strings.TrimPrefix(strings.TrimSpace(leadName), "@")
+	if leadName == "" {
+		leadName = "lead"
+	}
+	preferred := []string{"codex", "claude", "pi", "agy", "dsh", "opencode"}
+	var chosen config.Harness
+	found := false
+	for _, name := range preferred {
+		if st, chkErr := reg.CheckInstalled(name); chkErr == nil && st.Installed {
+			chosen = st.Harness
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("no supported agent CLI installed locally (supported: codex, claude, agy, dsh, opencode, pi)")
+	}
+	return &team.Team{
+		Version: 1,
+		Layout: team.LayoutConfig{
+			Mode:       "sidebar",
+			MaxPanes:   3,
+			BoardRatio: 16,
+		},
+		Lead: leadName,
+		Members: map[string]team.Member{
+			leadName: {
+				Name:       leadName,
+				Harness:    chosen.Name,
+				Model:      "default",
+				Reasoning:  chosen.DefaultReason,
+				Permission: "full",
+				Lifecycle:  "teammate",
+				Worktree:   "inherit",
+				Role:       "Primary lead & dynamic team author",
+			},
+		},
+	}, nil
+}
+
+func cmdTeam(client rex.Client, paths config.Paths, reg *config.HarnessRegistry, args []string) {
 	if len(args) == 0 {
-		fatal(fmt.Errorf("usage: rex-ade team <path|init|edit|validate|member|history|undo>"))
+		fatal(fmt.Errorf("usage: rex-ade team <path|edit|validate|member|history|undo>"))
 	}
 	sub := args[0]
 	rest := args[1:]
 
-	resolveTeamFile := func(dir string) (string, string) {
-		if envFile := os.Getenv("REX_ADE_TEAM_FILE"); envFile != "" && dir == "" {
-			key := os.Getenv("REX_ADE_PROJECT")
-			if key == "" {
-				key = strings.TrimSuffix(strings.TrimPrefix(envFile, paths.TeamsDir+"/"), ".md")
-			}
-			return key, envFile
-		}
-		if dir == "" {
-			dir = os.Getenv("REX_ADE_ROOT")
-		}
-		root, err := config.ResolveProjectRoot(dir)
-		if err != nil {
-			fatal(err)
-		}
-		rec, err := paths.RegisterProject(root)
-		if err != nil {
-			fatal(err)
-		}
-		return rec.Key, rec.TeamFile
-	}
-
 	switch sub {
+	case "init":
+		fatal(fmt.Errorf("'rex-ade team init' was removed because default team templates were eliminated; each task tab starts as a blank group chat and @lead authors its per-task team.md dynamically using SKILL.md (or pass 'rex-ade team member set @role ...' / 'rex-ade team edit')"))
+
 	case "path":
-		dir := ""
-		if len(rest) > 0 {
-			dir = rest[0]
+		fs := flag.NewFlagSet("team path", flag.ExitOnError)
+		fileFlag := fs.String("file", "", "explicit team.md path")
+		parseFlags(fs, rest)
+		_, file, err := resolveTaskTeamFile(client, paths, *fileFlag)
+		if err != nil {
+			fatal(err)
 		}
-		_, file := resolveTeamFile(dir)
 		fmt.Println(file)
 
-	case "init":
-		fs := flag.NewFlagSet("team init", flag.ExitOnError)
-		force := fs.Bool("force", false, "overwrite existing local team.md")
-		dir := fs.String("dir", "", "project directory")
+	case "edit":
+		fs := flag.NewFlagSet("team edit", flag.ExitOnError)
+		fileFlag := fs.String("file", "", "explicit team.md path")
 		parseFlags(fs, rest)
-
-		key, file := resolveTeamFile(*dir)
-		if !*force {
-			if _, err := os.Stat(file); err == nil {
-				fmt.Printf("team.md already exists at %s (use --force to overwrite)\n", file)
-				return
-			}
-		}
-		tm, err := team.DefaultTeam(reg)
+		_, file, err := resolveTaskTeamFile(client, paths, *fileFlag)
 		if err != nil {
 			fatal(err)
 		}
-		if err := team.SaveWithSnapshot(paths, key, file, tm); err != nil {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			fatal(err)
-		}
-		fmt.Printf("Initialized %s using locally installed harnesses: %s\n", file, strings.Join(reg.InstalledNames(), ", "))
-
-	case "edit":
-		dir := ""
-		if len(rest) > 0 {
-			dir = rest[0]
-		}
-		key, file := resolveTeamFile(dir)
-		if _, err := os.Stat(file); os.IsNotExist(err) {
-			tm, err := team.DefaultTeam(reg)
-			if err != nil {
-				fatal(err)
-			}
-			_ = team.SaveWithSnapshot(paths, key, file, tm)
 		}
 		editor := os.Getenv("EDITOR")
 		if editor == "" {
@@ -695,11 +728,13 @@ func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 		}
 
 	case "validate":
-		dir := ""
-		if len(rest) > 0 {
-			dir = rest[0]
+		fs := flag.NewFlagSet("team validate", flag.ExitOnError)
+		fileFlag := fs.String("file", "", "explicit team.md path")
+		parseFlags(fs, rest)
+		key, file, err := resolveTaskTeamFile(client, paths, *fileFlag)
+		if err != nil {
+			fatal(err)
 		}
-		key, file := resolveTeamFile(dir)
 		tm, err := team.Load(file)
 		if err != nil {
 			fatal(fmt.Errorf("parse %s: %w", file, err))
@@ -733,14 +768,10 @@ func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 		}
 		action := rest[0]
 		name := strings.TrimPrefix(rest[1], "@")
-		key, file := resolveTeamFile("")
-		tm, err := team.Load(file)
-		if err != nil {
-			fatal(err)
-		}
 		switch action {
 		case "set":
 			fs := flag.NewFlagSet("team member set", flag.ExitOnError)
+			fileFlag := fs.String("file", "", "explicit team.md path")
 			harness := fs.String("harness", "", "harness name (codex|claude|agy|dsh|opencode|pi)")
 			model := fs.String("model", "", "model name")
 			reasoning := fs.String("reasoning", "", "reasoning level (low|medium|high|xhigh)")
@@ -752,6 +783,14 @@ func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 			readonly := fs.Bool("readonly", false, "mark member readonly")
 			parseFlags(fs, rest[2:])
 
+			key, file, err := resolveTaskTeamFile(client, paths, *fileFlag)
+			if err != nil {
+				fatal(err)
+			}
+			tm, err := loadOrBootstrapTeam(file, os.Getenv("REX_ADE_ROLE"), reg)
+			if err != nil {
+				fatal(err)
+			}
 			m := tm.Members[name]
 			m.Name = name
 			if *harness != "" {
@@ -793,10 +832,29 @@ func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 			}
 			fmt.Printf("Updated @%s in %s\n", name, file)
 		case "rm":
+			fs := flag.NewFlagSet("team member rm", flag.ExitOnError)
+			fileFlag := fs.String("file", "", "explicit team.md path")
+			parseFlags(fs, rest[2:])
+			key, file, err := resolveTaskTeamFile(client, paths, *fileFlag)
+			if err != nil {
+				fatal(err)
+			}
+			tm, err := team.Load(file)
+			if err != nil {
+				fatal(err)
+			}
 			if name == tm.Lead {
 				fatal(fmt.Errorf("cannot remove current lead @%s", name))
 			}
 			delete(tm.Members, name)
+			var kept []team.WorkflowStep
+			for _, step := range tm.Workflow {
+				if step.From == name || step.To == name {
+					continue
+				}
+				kept = append(kept, step)
+			}
+			tm.Workflow = kept
 			if err := team.SaveWithSnapshot(paths, key, file, tm); err != nil {
 				fatal(err)
 			}
@@ -806,7 +864,13 @@ func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 		}
 
 	case "history":
-		key, _ := resolveTeamFile("")
+		fs := flag.NewFlagSet("team history", flag.ExitOnError)
+		fileFlag := fs.String("file", "", "explicit team.md path")
+		parseFlags(fs, rest)
+		key, _, err := resolveTaskTeamFile(client, paths, *fileFlag)
+		if err != nil {
+			fatal(err)
+		}
 		snaps, err := team.ListSnapshots(paths, key)
 		if err != nil {
 			fatal(err)
@@ -820,7 +884,13 @@ func cmdTeam(paths config.Paths, reg *config.HarnessRegistry, args []string) {
 		}
 
 	case "undo":
-		key, file := resolveTeamFile("")
+		fs := flag.NewFlagSet("team undo", flag.ExitOnError)
+		fileFlag := fs.String("file", "", "explicit team.md path")
+		parseFlags(fs, rest)
+		key, file, err := resolveTaskTeamFile(client, paths, *fileFlag)
+		if err != nil {
+			fatal(err)
+		}
 		restored, err := team.Undo(paths, key, file)
 		if err != nil {
 			fatal(err)
@@ -858,15 +928,15 @@ func printUsage() {
 Usage:
   rex-ade setup [--rex-config-dir DIR] [--no-rex-config]  Install Rex plugin, hook, and SKILL.md
   rex-ade doctor [--write-harnesses] [--json]   Detect locally installed agent CLIs (codex, claude, agy, dsh, opencode, pi)
-  rex-ade start [--name SLUG] [--no-board] [--board-ratio N] [--keep-shell] [@role ...]  Start the workflow sidebar and lead in this Rex tab
+  rex-ade start [--name SLUG] [--team FILE] [--no-board] [--board-ratio N] [--keep-shell] [@role ...]  Start a blank group chat tab (or pass --team FILE) with workflow sidebar and lead
   rex-ade resume [task] [--here|--new-tab] [--last] [--all] [--fresh] [--all-panes]  Restore a closed task layout and agent chat sessions
-  rex-ade tasks [--all] [--status active|closed|archived] [--json]  List managed tasks and session bindings
-  rex-ade board [--once] [--json] [--no-color]  Show live repos, tab members, and team.md workflow
+  rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json]  List managed tasks and session bindings
+  rex-ade board [--team-file FILE] [--once] [--json] [--no-color]  Show live repos, tab members, and per-task team.md workflow
   rex-ade delegate @role "assignment"           Run one worker and return its report
   rex-ade open [dir]                            Open or focus project session (single-repo or multi-repo workspace)
-  rex-ade task new <slug> [--worktree]          Open a task tab and launch the lead agent (works even without team.md)
+  rex-ade task new <slug> [--worktree]          Open a blank task tab and launch the lead agent
   rex-ade task list|show|resume|rename|archive|delete|close ...  Manage task lifecycle and layout snapshots
-  rex-ade spawn @<member> [flags]               Spawn a member into the sidebar slot pool (reusing completed ephemeral slots)
+  rex-ade spawn @<member> [flags]               Spawn a member from this task's team.md into the sidebar slot pool
   rex-ade say "message" [--steer|--queue] | chat | listen  Talk to teammates in this tab
   rex-ade send @<alias> "<msg>" [--expect-reply] [--steer|--queue]  Send (default steer on codex/claude/pi) or queue one line
   rex-ade reply <msg_id> "<msg>" [--steer|--queue]  Route reply back to the original sender
@@ -876,7 +946,7 @@ Usage:
   rex-ade accept|progress|blocked|complete|fail [text]
   rex-ade history | inbox | ready | receive
   rex-ade resolve <message-id> submitted|cancelled
-  rex-ade team <path|init|edit|validate|member|history|undo>
+  rex-ade team <path|edit|validate|member|history|undo> [--file FILE]
   rex-ade version                               Print rex-ade version
 `)
 }

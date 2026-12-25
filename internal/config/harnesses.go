@@ -100,15 +100,15 @@ func BuiltinHarnesses() map[string]Harness {
 			DisplayName:   "Antigravity CLI",
 			Bin:           "agy",
 			ModelFlag:     "--model {model}",
-			ReasoningFlag: "--reasoning {reasoning}",
+			ReasoningFlag: "--effort {reasoning}",
 			ResumeFlag:    "--resume {session_id}",
 			Steer:         boolPtr(false),
 			PermissionFlags: map[string]string{
-				"readonly": "",
-				"auto":     "",
+				"readonly": "--mode plan",
+				"auto":     "--mode auto",
 				"full":     "--dangerously-skip-permissions",
 			},
-			DefaultModel:  "gemini-3-pro",
+			DefaultModel:  "default",
 			DefaultReason: "medium",
 			DefaultPerm:   "full",
 			InstallHint:   "Install Google Antigravity CLI (agy) and ensure it is on PATH",
@@ -207,7 +207,7 @@ func LoadHarnessRegistry(cfgPath string, lookPath LookPathFunc) (*HarnessRegistr
 				}
 				reg.harnesses[name] = h
 			}
-		} else if !os.IsNotExist(err) {
+		} else if !os.IsNotExist(err) && !os.IsPermission(err) {
 			return nil, err
 		}
 	}
@@ -725,13 +725,13 @@ extra_args = []
 display_name = "Antigravity CLI"
 bin = "agy"
 model_flag = "--model {model}"
-reasoning_flag = "--reasoning {reasoning}"
+reasoning_flag = "--effort {reasoning}"
 resume_flag = "--resume {session_id}"
 steer = false
-permission_readonly = ""
-permission_auto = ""
+permission_readonly = "--mode plan"
+permission_auto = "--mode auto"
 permission_full = "--dangerously-skip-permissions"
-default_model = "gemini-3-pro"
+default_model = "default"
 default_reasoning = "medium"
 default_permission = "full"
 extra_args = []

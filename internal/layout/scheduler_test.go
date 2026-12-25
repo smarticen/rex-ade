@@ -48,8 +48,8 @@ func TestColdStartMultiRepoAndSlotRecycling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenProject failed: %v", err)
 	}
-	if !openRes.Created || openRes.TeamExists {
-		t.Fatalf("expected new session with TeamExists=false, got %+v", openRes)
+	if !openRes.Created {
+		t.Fatalf("expected new session, got %+v", openRes)
 	}
 	if len(openRes.Project.Repos) != 2 || openRes.Project.Repos[0] != "backend" || openRes.Project.Repos[1] != "frontend" {
 		t.Fatalf("expected discovered repos [backend frontend], got %v", openRes.Project.Repos)
@@ -68,15 +68,49 @@ func TestColdStartMultiRepoAndSlotRecycling(t *testing.T) {
 		t.Fatalf("expected cold-start multi-repo context in lead cmd, got: %s", joinedCmd)
 	}
 
-	// Simulate lead agent authoring team.md on demand
-	tm, err := team.DefaultTeam(reg)
-	if err != nil {
-		t.Fatal(err)
+	// Simulate lead agent authoring per-task team.md on demand
+	tm := &team.Team{
+		Version: 1,
+		Layout: team.LayoutConfig{
+			Mode:       "sidebar",
+			MaxPanes:   3,
+			BoardRatio: 16,
+		},
+		Lead: "lead",
+		Members: map[string]team.Member{
+			"lead": {
+				Name:       "lead",
+				Harness:    "codex",
+				Model:      "default",
+				Reasoning:  "high",
+				Permission: "full",
+				Lifecycle:  "teammate",
+				Role:       "Coordinator",
+			},
+			"coder": {
+				Name:       "coder",
+				Harness:    "claude",
+				Model:      "default",
+				Reasoning:  "medium",
+				Permission: "full",
+				Lifecycle:  "ephemeral",
+				Repo:       "backend",
+				Role:       "Backend dev",
+			},
+			"reviewer": {
+				Name:       "reviewer",
+				Harness:    "codex",
+				Model:      "default",
+				Reasoning:  "high",
+				Permission: "full",
+				Lifecycle:  "ephemeral",
+				Readonly:   true,
+				Role:       "Reviewer",
+			},
+		},
+		Body: "# Task Collaboration\n",
 	}
-	coder := tm.Members["coder"]
-	coder.Repo = "backend"
-	tm.Members["coder"] = coder
-	if err := team.SaveWithSnapshot(paths, openRes.Project.Key, openRes.Project.TeamFile, tm); err != nil {
+	if err := team.SaveWithSnapshot(paths, openRes.Project.Key+"--checkout-v2", taskRes.TeamFile, tm); err != nil {
 		t.Fatal(err)
 	}
 
