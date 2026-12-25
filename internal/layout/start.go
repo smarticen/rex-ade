@@ -10,6 +10,7 @@ import (
 
 	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/session"
 	"github.com/smarticen/rex-ade/internal/state"
 	"github.com/smarticen/rex-ade/internal/team"
 )
@@ -31,11 +32,12 @@ func (scheduler *Scheduler) currentTeam(record config.ProjectRecord) (*team.Team
 	return defaults, nil
 }
 
-// StartOptions controls optional workflow board pane and launcher shell behavior for rex-ade start.
+// StartOptions controls optional workflow board pane, task name, and launcher shell behavior for rex-ade start.
 type StartOptions struct {
 	NoBoard    bool
 	BoardRatio int
 	KeepShell  bool
+	TaskName   string
 }
 
 func (scheduler *Scheduler) Start(blockID, root string, members []string) ([]rex.Block, error) {
@@ -217,7 +219,12 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		return TaskResult{}, fmt.Errorf("original pane left the tab")
 	}
 	lead := roster.Members[roster.Lead]
-	task := config.SanitizeSlug(anchor.WindowID)
+	taskBase := config.SanitizeSlug(anchor.WindowID)
+	taskName := strings.TrimSpace(opts.TaskName)
+	if taskName != "" {
+		taskBase = config.SanitizeSlug(taskName)
+	}
+	task := registry.NextTaskID(taskBase)
 	cwd := record.Root
 	if roster.Layout.DefaultWorktree || lead.Worktree == "isolated" {
 		if len(record.Repos) != 1 || record.Repos[0] != "." {
@@ -228,6 +235,7 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 			return TaskResult{}, err
 		}
 	}
+	leadSessionID, leadPaneToken := session.Prepare(lead.Harness, scheduler.Paths.SessionsDir, task, roles[0])
 	var available []string
 	for name, member := range roster.Members {
 		if name != roster.Lead {
@@ -235,7 +243,7 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		}
 	}
 	sort.Strings(available)
-	prompt := fmt.Sprintf("You are %s, coordinator among equal peers in this Rex tab. Active: %s. Available: %s. %sWait for the user's request. Handle simple work yourself. For team work read %s. Invite a missing peer once with rex-ade spawn @role, then use rex-ade send @role 'message' or rex-ade say 'group update'. Reuse the same peer across turns. Coordinate independent work in parallel, share progress proactively, answer questions and verify the combined results. Never use subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], strings.Join(roles, ", "), strings.Join(available, ", "), formatWorkflowPrompt(roster), scheduler.Paths.SkillFile) + peerProtocol
+	prompt := fmt.Sprintf("You are %s, coordinator among equal peers in this Rex tab. Active: %s. Available: %s. %sWait for the user's request. Handle simple work yourself. For team work read %s. Invite a missing peer once with rex-ade spawn @role, then use rex-ade send @role 'message' or rex-ade say 'group update'. Reuse the same peer across turns. Coordinate independent work in parallel, share progress proactively, answer questions and verify the combined results. Never use subagents, delegate, timers, or close teammates. Respect the permissions set at startup. Never ask the user to run collaboration commands. ", roles[0], strings.Join(roles, ", "), strings.Join(available, ", "), formatWorkflowPrompt(roster), scheduler.Paths.SkillFile) + peerProtocol + " " + session.FormatMarker(leadPaneToken)
 	contextFile := filepath.Join(scheduler.Paths.ContextDir, record.Key+"-"+task+".md")
 	if err := os.WriteFile(contextFile, []byte(prompt), 0600); err != nil {
 		return TaskResult{}, err
@@ -244,7 +252,15 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 	if !ok || (harness.ContextFlag == "" && harness.ContextFileFlag == "" && !strings.Contains(harness.CmdTemplate, "{context_")) {
 		return TaskResult{}, fmt.Errorf("lead %s needs a startup context flag", lead.Harness)
 	}
-	command, err := scheduler.Registry.BuildCommandWithContext(lead.Harness, lead.Model, lead.Reasoning, lead.Permission, prompt, contextFile)
+	command, err := scheduler.Registry.BuildCommandWithOptions(config.CommandOptions{
+		Harness:     lead.Harness,
+		Model:       lead.Model,
+		Reasoning:   lead.Reasoning,
+		Permission:  lead.Permission,
+		ContextText: prompt,
+		ContextFile: contextFile,
+		SessionID:   leadSessionID,
+	})
 	if err != nil {
 		return TaskResult{}, err
 	}
@@ -310,12 +326,74 @@ func (scheduler *Scheduler) startLead(record config.ProjectRecord, anchor rex.Bl
 		}
 	}
 
-	agentRecord := &state.Agent{Project: record.Key, Root: record.Root, Task: task, Session: anchor.SessionID, Window: anchor.WindowID, Block: block.ID, Alias: block.Label, Lead: true, Manual: true, Lifecycle: "teammate", Harness: lead.Harness, Phase: "ready", Updated: time.Now().UTC()}
+	now := time.Now().UTC()
+	agentRecord := &state.Agent{
+		Project:        record.Key,
+		Root:           record.Root,
+		Task:           task,
+		TaskID:         task,
+		PaneToken:      leadPaneToken,
+		AgentSessionID: leadSessionID,
+		Model:          lead.Model,
+		Reasoning:      lead.Reasoning,
+		Permission:     lead.Permission,
+		WorkDir:        cwd,
+		Repo:           lead.Repo,
+		Session:        anchor.SessionID,
+		Window:         anchor.WindowID,
+		Block:          block.ID,
+		Alias:          block.Label,
+		Lead:           true,
+		Manual:         true,
+		Lifecycle:      "teammate",
+		Harness:        lead.Harness,
+		Phase:          "ready",
+		Updated:        now,
+	}
 	if boardBlock.ID != "" {
 		agentRecord.BoardBlock = boardBlock.ID
 		agentRecord.BoardRatio = boardRatio
 	}
 	registry.Agents[block.ID] = agentRecord
+	registry.Tasks[task] = &state.Task{
+		ID:        task,
+		Name:      taskName,
+		Project:   record.Key,
+		Root:      record.Root,
+		WorkDir:   cwd,
+		TeamFile:  record.TeamFile,
+		SessionID: anchor.SessionID,
+		WindowID:  anchor.WindowID,
+		Manual:    true,
+		Status:    state.TaskStatusActive,
+		Layout: state.TaskLayout{
+			ShowBoard:       boardBlock.ID != "",
+			BoardBlock:      boardBlock.ID,
+			BoardRatio:      boardRatio,
+			KeepShell:       opts.KeepShell,
+			LeadWorkerRatio: 0.65,
+		},
+		Panes: []state.TaskPane{{
+			Order:          0,
+			Alias:          block.Label,
+			Member:         lead.Name,
+			Lead:           true,
+			Harness:        lead.Harness,
+			Model:          lead.Model,
+			Reasoning:      lead.Reasoning,
+			Permission:     lead.Permission,
+			Lifecycle:      "teammate",
+			Repo:           lead.Repo,
+			WorkDir:        cwd,
+			ContextFile:    contextFile,
+			BlockID:        block.ID,
+			PaneToken:      leadPaneToken,
+			AgentSessionID: leadSessionID,
+			StartedAt:      now,
+		}},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
 	if err := registry.Save(); err != nil {
 		if boardBlock.ID != "" {
 			_ = scheduler.Client.CloseBlock(boardBlock.ID)

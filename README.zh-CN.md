@@ -50,10 +50,25 @@ rex-ade start
 
 ```sh
 rex-ade start @coder @reviewer      # 同时启动指定成员
+rex-ade start --name auth-fix       # 为当前任务命名，便于后续管理与恢复
 rex-ade start --board-ratio 18      # 调整最左侧流程侧边栏宽度占比（10..45%，默认 16）
 rex-ade start --keep-shell          # 在最右侧保留原启动终端窗格
 rex-ade start --no-board            # 跳过打开最左侧流程侧边栏
 ```
+
+不小心手动关闭了标签页？可以直接管理任务并原样恢复布局和 Agent 会话：
+
+```sh
+rex-ade resume                      # 恢复最近关闭的任务（多个时交互式选择）
+rex-ade resume auth-fix             # 按名称或 ID 恢复原布局并重连各 Agent 会话
+rex-ade tasks                       # 查看任务列表、状态、窗格数与已关联会话数
+rex-ade task show auth-fix          # 查看布局快照及每个成员关联的 Agent Session ID
+rex-ade task rename auth-fix v2     # 重命名任务
+rex-ade task archive auth-fix       # 归档已完成的任务
+rex-ade task delete auth-fix        # 删除任务记录
+```
+
+`rex-ade resume` 会智能选择打开方式：在空标签页内运行时原地恢复（类似 `rex-ade start`），在已有团队的标签页或 Rex 外运行时自动在对应项目 Session 中新建标签页恢复（可用 `--here` / `--new-tab` 显式指定）。默认只恢复关闭标签页前仍存活的窗格（传入 `--all-panes` 可同时拉起更早单独关闭的成员），并自动关联恢复 Claude Code（`--session-id`/`--resume`）、Codex（`codex resume`）、Pi（`--session`）、OpenCode（`-s`）和 Antigravity（`--resume`）的会话聊天；若某个窗格尚未产生对话记录，会自动降级为新会话启动而不阻塞恢复。
 
 直接输入你的需求：
 

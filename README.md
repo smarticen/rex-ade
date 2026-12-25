@@ -50,10 +50,25 @@ Optional flags:
 
 ```sh
 rex-ade start @coder @reviewer      # Start coordinator and specific teammates immediately
+rex-ade start --name auth-fix       # Give this task a friendly name for resume & task management
 rex-ade start --board-ratio 18      # Adjust leftmost workflow sidebar width (10..45%, default 16)
 rex-ade start --keep-shell          # Keep the original launcher shell pane on the right
 rex-ade start --no-board            # Skip opening the leftmost workflow sidebar
 ```
+
+Closed a tab by accident and want to pick up where you left off?
+
+```sh
+rex-ade resume                      # Resume the closed task (interactive picker if multiple)
+rex-ade resume auth-fix             # Restore layout and reattach agent chat sessions by name/ID
+rex-ade tasks                       # List active and closed tasks with linked session counts
+rex-ade task show auth-fix          # Inspect layout snapshot and bound agent session IDs
+rex-ade task rename auth-fix v2     # Rename a task
+rex-ade task archive auth-fix       # Archive a finished task
+rex-ade task delete auth-fix        # Remove a task record
+```
+
+When restoring a closed task, `rex-ade resume` restores in-place if run in an empty Rex tab (or opens a new tab in the project session if run from a busy tab or outside Rex; override with `--here` / `--new-tab`), restores only panes that were still alive before tab close (pass `--all-panes` to include previously closed panes), and automatically reattaches native chat sessions for Claude Code (`--session-id`/`--resume`), Codex (`codex resume`), Pi (`--session`), OpenCode (`-s`), and Antigravity (`--resume`). If a pane has no persisted conversation yet, it falls back cleanly to a fresh launch.
 
 Then describe what you want:
 

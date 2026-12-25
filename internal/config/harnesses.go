@@ -19,9 +19,13 @@ type Harness struct {
 	Aliases         []string
 	ModelFlag       string
 	ReasoningFlag   string
-	ContextFlag     string            // e.g. `-c developer_instructions={context_toml}` or `--append-system-prompt {context_text}`
-	ContextFileFlag string            // e.g. `--append-system-prompt-file {context_file}`
-	PermissionFlags map[string]string // keys: "readonly", "auto", "full"
+	ContextFlag       string            // e.g. `-c developer_instructions={context_toml}` or `--append-system-prompt {context_text}`
+	ContextFileFlag   string            // e.g. `--append-system-prompt-file {context_file}`
+	SessionIDFlag     string            // e.g. `--session-id {session_id}` or `--session {session_id}`
+	ResumeFlag        string            // e.g. `--resume {session_id}` or `-s {session_id}`
+	ResumeCmdTemplate string            // e.g. `{bin} resume {model_flag} {reasoning_flag} {permission_flag} {extra_args} {session_id}`
+	Steer             *bool             // whether mid-turn input injection while working is supported
+	PermissionFlags   map[string]string // keys: "readonly", "auto", "full"
 	ExtraArgs       []string
 	CmdTemplate     string
 	DefaultModel    string
@@ -40,6 +44,13 @@ type HarnessStatus struct {
 // LookPathFunc abstracts exec.LookPath for deterministic testing.
 type LookPathFunc func(file string) (string, error)
 
+func boolPtr(v bool) *bool { return &v }
+
+// SupportsSteer reports whether this harness accepts mid-turn input while working.
+func (h Harness) SupportsSteer() bool {
+	return h.Steer != nil && *h.Steer
+}
+
 // BuiltinHarnesses returns the 6 supported agent engines out of the box:
 // codex, claude (Claude Code), agy, dsh, opencode, and pi.
 func BuiltinHarnesses() map[string]Harness {
@@ -50,7 +61,9 @@ func BuiltinHarnesses() map[string]Harness {
 			Bin:           "codex",
 			ModelFlag:     "-m {model}",
 			ReasoningFlag: "-c model_reasoning_effort={reasoning}",
-			ContextFlag:   "-c developer_instructions={context_toml}",
+			ContextFlag:       "-c developer_instructions={context_toml}",
+			ResumeCmdTemplate: "{bin} resume {model_flag} {reasoning_flag} {permission_flag} {extra_args} {session_id}",
+			Steer:             boolPtr(true),
 			PermissionFlags: map[string]string{
 				"readonly": "--sandbox read-only",
 				"auto":     "--full-auto",
@@ -69,6 +82,9 @@ func BuiltinHarnesses() map[string]Harness {
 			ModelFlag:       "--model {model}",
 			ReasoningFlag:   "--effort {reasoning}",
 			ContextFileFlag: "--append-system-prompt-file {context_file}",
+			SessionIDFlag:   "--session-id {session_id}",
+			ResumeFlag:      "--resume {session_id}",
+			Steer:           boolPtr(true),
 			PermissionFlags: map[string]string{
 				"readonly": "--permission-mode plan",
 				"auto":     "--permission-mode acceptEdits",
@@ -85,6 +101,8 @@ func BuiltinHarnesses() map[string]Harness {
 			Bin:           "agy",
 			ModelFlag:     "--model {model}",
 			ReasoningFlag: "--reasoning {reasoning}",
+			ResumeFlag:    "--resume {session_id}",
+			Steer:         boolPtr(false),
 			PermissionFlags: map[string]string{
 				"readonly": "",
 				"auto":     "",
@@ -101,6 +119,7 @@ func BuiltinHarnesses() map[string]Harness {
 			Bin:           "dsh",
 			ModelFlag:     "--model {model}",
 			ReasoningFlag: "--reasoning {reasoning}",
+			Steer:         boolPtr(false),
 			PermissionFlags: map[string]string{
 				"readonly": "",
 				"auto":     "",
@@ -117,6 +136,8 @@ func BuiltinHarnesses() map[string]Harness {
 			Bin:           "opencode",
 			ModelFlag:     "--model {model}",
 			ReasoningFlag: "--reasoning {reasoning}",
+			ResumeFlag:    "-s {session_id}",
+			Steer:         boolPtr(false),
 			PermissionFlags: map[string]string{
 				"readonly": "",
 				"auto":     "--auto",
@@ -134,6 +155,9 @@ func BuiltinHarnesses() map[string]Harness {
 			ModelFlag:     "--model {model}",
 			ReasoningFlag: "--thinking {reasoning}",
 			ContextFlag:   "--append-system-prompt {context_text}",
+			SessionIDFlag: "--session {session_id}",
+			ResumeFlag:    "--session {session_id}",
+			Steer:         boolPtr(true),
 			PermissionFlags: map[string]string{
 				"readonly": "",
 				"auto":     "",
@@ -218,6 +242,18 @@ func mergeHarness(base, over Harness) Harness {
 	if over.ContextFileFlag != "" {
 		base.ContextFileFlag = over.ContextFileFlag
 	}
+	if over.SessionIDFlag != "" {
+		base.SessionIDFlag = over.SessionIDFlag
+	}
+	if over.ResumeFlag != "" {
+		base.ResumeFlag = over.ResumeFlag
+	}
+	if over.ResumeCmdTemplate != "" {
+		base.ResumeCmdTemplate = over.ResumeCmdTemplate
+	}
+	if over.Steer != nil {
+		base.Steer = boolPtr(*over.Steer)
+	}
 	if len(over.PermissionFlags) > 0 {
 		if base.PermissionFlags == nil {
 			base.PermissionFlags = map[string]string{}
@@ -255,6 +291,15 @@ func (r *HarnessRegistry) Resolve(name string) (Harness, bool) {
 	}
 	h, ok := r.harnesses[canon]
 	return h, ok
+}
+
+// SupportsSteer reports whether the named harness supports mid-turn steer delivery while working.
+func (r *HarnessRegistry) SupportsSteer(name string) bool {
+	if r == nil || name == "" {
+		return false
+	}
+	h, ok := r.Resolve(name)
+	return ok && h.SupportsSteer()
 }
 
 // CheckInstalled checks whether the named harness is both whitelisted and present on PATH.
@@ -296,15 +341,45 @@ func (r *HarnessRegistry) InstalledNames() []string {
 	return out
 }
 
+// CommandOptions controls how a harness command is compiled, including optional startup context
+// and session creation/resume flags.
+type CommandOptions struct {
+	Harness     string
+	Model       string
+	Reasoning   string
+	Permission  string
+	ContextText string
+	ContextFile string
+	SessionID   string
+	Resume      bool
+}
+
 // BuildCommand compiles a harness + model + reasoning + permission into an argv slice without startup context.
 func (r *HarnessRegistry) BuildCommand(harnessName, model, reasoning, permission string) ([]string, error) {
-	return r.BuildCommandWithContext(harnessName, model, reasoning, permission, "", "")
+	return r.BuildCommandWithOptions(CommandOptions{
+		Harness:    harnessName,
+		Model:      model,
+		Reasoning:  reasoning,
+		Permission: permission,
+	})
 }
 
 // BuildCommandWithContext compiles a harness + model + reasoning + permission + optional silent startup context
 // into an argv slice. Context values are substituted per-token so spaces are preserved intact.
 func (r *HarnessRegistry) BuildCommandWithContext(harnessName, model, reasoning, permission, contextText, contextFile string) ([]string, error) {
-	st, err := r.CheckInstalled(harnessName)
+	return r.BuildCommandWithOptions(CommandOptions{
+		Harness:     harnessName,
+		Model:       model,
+		Reasoning:   reasoning,
+		Permission:  permission,
+		ContextText: contextText,
+		ContextFile: contextFile,
+	})
+}
+
+// BuildCommandWithOptions compiles a harness command for either a new or resumed session.
+func (r *HarnessRegistry) BuildCommandWithOptions(opts CommandOptions) ([]string, error) {
+	st, err := r.CheckInstalled(opts.Harness)
 	if err != nil {
 		return nil, err
 	}
@@ -316,12 +391,15 @@ func (r *HarnessRegistry) BuildCommandWithContext(harnessName, model, reasoning,
 		return nil, fmt.Errorf("harness %q (binary %q) is not installed locally%s", st.Harness.Name, st.Harness.Bin, hint)
 	}
 	h := st.Harness
+	model := opts.Model
 	if model == "" {
 		model = h.DefaultModel
 	}
+	reasoning := opts.Reasoning
 	if reasoning == "" {
 		reasoning = h.DefaultReason
 	}
+	permission := opts.Permission
 	if permission == "" {
 		permission = h.DefaultPerm
 	}
@@ -332,63 +410,126 @@ func (r *HarnessRegistry) BuildCommandWithContext(harnessName, model, reasoning,
 	if permission != "" && h.PermissionFlags != nil {
 		permFlag = h.PermissionFlags[strings.ToLower(permission)]
 	}
-
 	if permission == "collaborate" {
 		permFlag = "--ask-for-approval never --sandbox workspace-write -c sandbox_workspace_write.network_access=true"
+	} else if opts.Resume && h.Name == "codex" && strings.EqualFold(permission, "auto") {
+		// codex resume does not support --full-auto; map to equivalent supported flags.
+		permFlag = "--sandbox workspace-write --ask-for-approval on-request"
 	}
+
+	expandFlag := func(flagTpl string) []string {
+		if flagTpl == "" {
+			return nil
+		}
+		var out []string
+		for _, tok := range strings.Fields(flagTpl) {
+			out = append(out, expandTokenWithSession(tok, h.Bin, model, reasoning, opts.ContextText, opts.ContextFile, opts.SessionID))
+		}
+		return out
+	}
+
+	modelArgs := []string(nil)
+	if model != "" && model != "default" && h.ModelFlag != "" {
+		modelArgs = expandFlag(h.ModelFlag)
+	}
+	reasoningArgs := []string(nil)
+	if reasoning != "" && h.ReasoningFlag != "" {
+		reasoningArgs = expandFlag(h.ReasoningFlag)
+	}
+	permArgs := []string(nil)
+	if permFlag != "" {
+		permArgs = strings.Fields(permFlag)
+	}
+	ctxArgs := []string(nil)
+	if opts.ContextFile != "" && h.ContextFileFlag != "" {
+		ctxArgs = expandFlag(h.ContextFileFlag)
+	} else if opts.ContextText != "" && h.ContextFlag != "" {
+		ctxArgs = expandFlag(h.ContextFlag)
+	}
+	sessionIDArgs := []string(nil)
+	if !opts.Resume && opts.SessionID != "" && h.SessionIDFlag != "" {
+		sessionIDArgs = expandFlag(h.SessionIDFlag)
+	}
+
+	if opts.Resume {
+		if opts.SessionID == "" {
+			return nil, fmt.Errorf("session ID is required to resume harness %q", h.Name)
+		}
+		if h.ResumeCmdTemplate != "" {
+			tokens := strings.Fields(h.ResumeCmdTemplate)
+			var argv []string
+			for _, tok := range tokens {
+				switch tok {
+				case "{model_flag}":
+					argv = append(argv, modelArgs...)
+				case "{reasoning_flag}":
+					argv = append(argv, reasoningArgs...)
+				case "{permission_flag}":
+					argv = append(argv, permArgs...)
+				case "{context_flag}":
+					if opts.ContextText != "" {
+						argv = append(argv, expandFlag(h.ContextFlag)...)
+					}
+				case "{context_file_flag}":
+					if opts.ContextFile != "" {
+						argv = append(argv, expandFlag(h.ContextFileFlag)...)
+					}
+				case "{extra_args}":
+					argv = append(argv, h.ExtraArgs...)
+				default:
+					argv = append(argv, expandTokenWithSession(tok, h.Bin, model, reasoning, opts.ContextText, opts.ContextFile, opts.SessionID))
+				}
+			}
+			return argv, nil
+		}
+		if h.ResumeFlag == "" {
+			return nil, fmt.Errorf("harness %q does not define a resume command", h.Name)
+		}
+		argv := []string{h.Bin}
+		argv = append(argv, expandFlag(h.ResumeFlag)...)
+		argv = append(argv, modelArgs...)
+		argv = append(argv, reasoningArgs...)
+		argv = append(argv, permArgs...)
+		argv = append(argv, h.ExtraArgs...)
+		return argv, nil
+	}
+
 	if h.CmdTemplate != "" {
 		tokens := strings.Fields(h.CmdTemplate)
 		var argv []string
 		for _, tok := range tokens {
-			if tok == "{extra_args}" {
+			switch tok {
+			case "{extra_args}":
 				argv = append(argv, h.ExtraArgs...)
-				continue
+			case "{permission_flag}":
+				argv = append(argv, permArgs...)
+			case "{session_id_flag}":
+				argv = append(argv, sessionIDArgs...)
+			default:
+				argv = append(argv, expandTokenWithSession(tok, h.Bin, model, reasoning, opts.ContextText, opts.ContextFile, opts.SessionID))
 			}
-			if tok == "{permission_flag}" {
-				if permFlag != "" {
-					argv = append(argv, strings.Fields(permFlag)...)
-				}
-				continue
-			}
-			argv = append(argv, expandToken(tok, h.Bin, model, reasoning, contextText, contextFile))
 		}
 		return argv, nil
 	}
 
 	argv := []string{h.Bin}
-	if model != "" && model != "default" && h.ModelFlag != "" {
-		for _, tok := range strings.Fields(h.ModelFlag) {
-			argv = append(argv, expandToken(tok, h.Bin, model, reasoning, contextText, contextFile))
-		}
-	}
-	if reasoning != "" && h.ReasoningFlag != "" {
-		for _, tok := range strings.Fields(h.ReasoningFlag) {
-			argv = append(argv, expandToken(tok, h.Bin, model, reasoning, contextText, contextFile))
-		}
-	}
-	if permFlag != "" {
-		argv = append(argv, strings.Fields(permFlag)...)
-	}
-	if contextFile != "" && h.ContextFileFlag != "" {
-		for _, tok := range strings.Fields(h.ContextFileFlag) {
-			argv = append(argv, expandToken(tok, h.Bin, model, reasoning, contextText, contextFile))
-		}
-	} else if contextText != "" && h.ContextFlag != "" {
-		for _, tok := range strings.Fields(h.ContextFlag) {
-			argv = append(argv, expandToken(tok, h.Bin, model, reasoning, contextText, contextFile))
-		}
-	}
+	argv = append(argv, modelArgs...)
+	argv = append(argv, reasoningArgs...)
+	argv = append(argv, permArgs...)
+	argv = append(argv, ctxArgs...)
+	argv = append(argv, sessionIDArgs...)
 	argv = append(argv, h.ExtraArgs...)
 	return argv, nil
 }
 
-func expandToken(tok, bin, model, reasoning, contextText, contextFile string) string {
+func expandTokenWithSession(tok, bin, model, reasoning, contextText, contextFile, sessionID string) string {
 	tok = strings.ReplaceAll(tok, "{bin}", bin)
 	tok = strings.ReplaceAll(tok, "{model}", model)
 	tok = strings.ReplaceAll(tok, "{reasoning}", reasoning)
 	tok = strings.ReplaceAll(tok, "{context_file}", contextFile)
 	tok = strings.ReplaceAll(tok, "{context_text}", contextText)
 	tok = strings.ReplaceAll(tok, "{context_toml}", strconv.Quote(contextText))
+	tok = strings.ReplaceAll(tok, "{session_id}", sessionID)
 	return tok
 }
 
@@ -445,6 +586,18 @@ func ParseHarnessesTOML(content string) (map[string]Harness, error) {
 			h.ContextFlag = unquoteTOML(val)
 		case "context_file_flag":
 			h.ContextFileFlag = unquoteTOML(val)
+		case "session_id_flag":
+			h.SessionIDFlag = unquoteTOML(val)
+		case "resume_flag":
+			h.ResumeFlag = unquoteTOML(val)
+		case "resume_cmd_template":
+			h.ResumeCmdTemplate = unquoteTOML(val)
+		case "steer":
+			b, err := strconv.ParseBool(unquoteTOML(val))
+			if err != nil {
+				return nil, fmt.Errorf("line %d: invalid bool for steer: %q", lineNo, val)
+			}
+			h.Steer = boolPtr(b)
 		case "permission_readonly", "permission_auto", "permission_full":
 			if h.PermissionFlags == nil {
 				h.PermissionFlags = map[string]string{}
@@ -540,6 +693,8 @@ bin = "codex"
 model_flag = "-m {model}"
 reasoning_flag = "-c model_reasoning_effort={reasoning}"
 context_flag = "-c developer_instructions={context_toml}"
+resume_cmd_template = "{bin} resume {model_flag} {reasoning_flag} {permission_flag} {extra_args} {session_id}"
+steer = true
 permission_readonly = "--sandbox read-only"
 permission_auto = "--full-auto"
 permission_full = "--dangerously-bypass-approvals-and-sandbox"
@@ -555,6 +710,9 @@ aliases = ["claude-code", "claude_code"]
 model_flag = "--model {model}"
 reasoning_flag = "--effort {reasoning}"
 context_file_flag = "--append-system-prompt-file {context_file}"
+session_id_flag = "--session-id {session_id}"
+resume_flag = "--resume {session_id}"
+steer = true
 permission_readonly = "--permission-mode plan"
 permission_auto = "--permission-mode acceptEdits"
 permission_full = "--dangerously-skip-permissions"
@@ -568,6 +726,8 @@ display_name = "Antigravity CLI"
 bin = "agy"
 model_flag = "--model {model}"
 reasoning_flag = "--reasoning {reasoning}"
+resume_flag = "--resume {session_id}"
+steer = false
 permission_readonly = ""
 permission_auto = ""
 permission_full = "--dangerously-skip-permissions"
@@ -581,6 +741,7 @@ display_name = "DeepSeek Harness"
 bin = "dsh"
 model_flag = "--model {model}"
 reasoning_flag = "--reasoning {reasoning}"
+steer = false
 permission_readonly = ""
 permission_auto = ""
 permission_full = ""
@@ -594,6 +755,8 @@ display_name = "OpenCode"
 bin = "opencode"
 model_flag = "--model {model}"
 reasoning_flag = "--reasoning {reasoning}"
+resume_flag = "-s {session_id}"
+steer = false
 permission_readonly = ""
 permission_auto = "--auto"
 permission_full = "--auto"
@@ -608,6 +771,9 @@ bin = "pi"
 model_flag = "--model {model}"
 reasoning_flag = "--thinking {reasoning}"
 context_flag = "--append-system-prompt {context_text}"
+session_id_flag = "--session {session_id}"
+resume_flag = "--session {session_id}"
+steer = true
 permission_readonly = ""
 permission_auto = ""
 permission_full = ""

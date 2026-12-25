@@ -19,6 +19,8 @@ local defaults = {
     edit_team = nil,    -- e.g. "ctrl+a>e"
     status = nil,       -- e.g. "ctrl+a>s"
     board = nil,        -- e.g. "ctrl+a>w"
+    tasks = nil,        -- e.g. "ctrl+a>l"
+    resume = nil,       -- e.g. "ctrl+a>r"
   },
 }
 

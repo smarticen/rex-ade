@@ -68,6 +68,7 @@ type Client interface {
 
 	ListWindows(sessionID string) ([]Window, error)
 	CreateWindow(sessionID, label, cwd string, cmd []string, env map[string]string) (Window, Block, error)
+	FocusWindow(sessionID, windowID string) error
 	CloseWindow(windowID string) error
 
 	ListBlocks(sessionID, windowID string) ([]Block, error)
@@ -334,6 +335,23 @@ func (client *CLIClient) ResizePane(sessionID, direction, beforeBlockID, afterBl
 	_, err = client.run("", "api", "call", "-s", sessionID, "session.resize_pane", string(payload))
 	return err
 }
+func (client *CLIClient) FocusWindow(sessionID, windowID string) error {
+	var sessionErr error
+	if sessionID != "" {
+		sessionErr = client.FocusSession(sessionID)
+	}
+	if windowID != "" {
+		args := []string{"window", "select"}
+		if sessionID != "" {
+			args = append(args, "-s", sessionID)
+		}
+		args = append(args, windowID)
+		if _, err := client.run("", args...); err != nil && sessionErr != nil {
+			return sessionErr
+		}
+	}
+	return sessionErr
+}
 func (client *CLIClient) CloseWindow(id string) error {
 	_, err := client.run("", "window", "close", id)
 	return err
@@ -383,9 +401,10 @@ type MockClient struct {
 	Windows  map[string]Window
 	Blocks   map[string]Block
 	Sent     map[string][]string
-	Resizes  []ResizeCall
-	Focused  string
-	nextID   int
+	Resizes       []ResizeCall
+	Focused       string
+	FocusedWindow string
+	nextID        int
 }
 
 func NewMockClient() *MockClient {
@@ -437,6 +456,12 @@ func (m *MockClient) CreateWindow(sessionID, label, _ string, _ []string, _ map[
 	m.Windows[w.ID] = w
 	m.Blocks[b.ID] = b
 	return w, b, nil
+}
+
+func (m *MockClient) FocusWindow(sessionID, windowID string) error {
+	m.Focused = sessionID
+	m.FocusedWindow = windowID
+	return nil
 }
 
 func (m *MockClient) CloseWindow(windowID string) error {

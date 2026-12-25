@@ -141,6 +141,8 @@ func Collect(opts CollectOptions) Snapshot {
 	agentByID := map[string]*state.Agent{}
 	pendingByBlock := map[string]int{}
 	var messages []state.Message
+	var activeTask *state.Task
+	var activeTaskID string
 
 	if opts.Paths.StateDir != "" {
 		if reg, err := state.Open(opts.Paths.StateDir); err == nil {
@@ -157,16 +159,32 @@ func Collect(opts CollectOptions) Snapshot {
 					tabAgents = append(tabAgents, agent)
 				}
 			}
+			if opts.WindowID != "" {
+				if t := reg.FindTaskByWindow(opts.SessionID, opts.WindowID); t != nil {
+					cp := *t
+					if len(t.Panes) > 0 {
+						cp.Panes = make([]state.TaskPane, len(t.Panes))
+						copy(cp.Panes, t.Panes)
+					}
+					activeTask = &cp
+					activeTaskID = cp.ID
+				}
+			}
 			messages = append(messages, reg.Messages...)
 			reg.Close()
 		}
 	}
 
 	if snap.TaskSlug == "" {
-		for _, a := range tabAgents {
-			if a.Lead && a.Task != "" {
-				snap.TaskSlug = a.Task
-				break
+		if activeTask != nil && activeTask.DisplayName() != "" {
+			snap.TaskSlug = activeTask.DisplayName()
+		}
+		if snap.TaskSlug == "" {
+			for _, a := range tabAgents {
+				if a.Lead && a.Task != "" {
+					snap.TaskSlug = a.Task
+					break
+				}
 			}
 		}
 		if snap.TaskSlug == "" && len(tabAgents) > 0 && tabAgents[0].Task != "" {
@@ -192,6 +210,12 @@ func Collect(opts CollectOptions) Snapshot {
 				}
 			}
 		}
+	}
+
+	// Passive lightweight sync: keep Task.Panes closure state, board presence, and
+	// discovered native session IDs fresh while the tab is open.
+	if activeTask != nil && activeTask.Status == state.TaskStatusActive && opts.Paths.StateDir != "" {
+		syncBoardTask(opts.Paths.StateDir, activeTask, liveBlockSet)
 	}
 
 	tabBlockSet := map[string]bool{}
@@ -305,7 +329,7 @@ func Collect(opts CollectOptions) Snapshot {
 	seenGroups := map[string]bool{}
 	for i := len(messages) - 1; i >= 0 && len(recent) < 6; i-- {
 		msg := messages[i]
-		if !messageBelongsToTab(msg, agentByID, tabBlockSet, opts.SessionID, opts.WindowID, root) {
+		if !messageBelongsToTab(msg, agentByID, tabBlockSet, opts.SessionID, opts.WindowID, root, activeTaskID) {
 			continue
 		}
 		toAlias := msg.ToAlias
@@ -434,8 +458,66 @@ func Collect(opts CollectOptions) Snapshot {
 	return snap
 }
 
-func messageBelongsToTab(msg state.Message, agentByID map[string]*state.Agent, tabBlockSet map[string]bool, sessionID, windowID, root string) bool {
+func syncBoardTask(stateDir string, task *state.Task, liveBlockSet map[string]bool) {
+	needBlockSync := false
+	liveManaged := 0
+	if len(liveBlockSet) > 0 {
+		for _, p := range task.Panes {
+			if p.BlockID != "" && liveBlockSet[p.BlockID] {
+				liveManaged++
+			}
+		}
+		if liveManaged > 0 {
+			for _, p := range task.Panes {
+				if !p.Closed && p.BlockID != "" && !liveBlockSet[p.BlockID] {
+					needBlockSync = true
+					break
+				}
+			}
+			if task.Layout.ShowBoard && task.Layout.BoardBlock != "" && !liveBlockSet[task.Layout.BoardBlock] {
+				needBlockSync = true
+			}
+		}
+	}
+
+	if !needBlockSync || liveManaged == 0 {
+		return
+	}
+	reg, err := state.Open(stateDir)
+	if err != nil {
+		return
+	}
+	defer reg.Close()
+	stored := reg.Tasks[task.ID]
+	if stored == nil || stored.Status != state.TaskStatusActive {
+		return
+	}
+	dirty := false
+	for i := range stored.Panes {
+		p := &stored.Panes[i]
+		if !p.Closed && p.BlockID != "" && !liveBlockSet[p.BlockID] {
+			p.Closed = true
+			if a := reg.Agents[p.BlockID]; a != nil {
+				a.Released = true
+			}
+			dirty = true
+		}
+	}
+	if stored.Layout.ShowBoard && stored.Layout.BoardBlock != "" && !liveBlockSet[stored.Layout.BoardBlock] {
+		stored.Layout.ShowBoard = false
+		dirty = true
+	}
+	if dirty {
+		stored.UpdatedAt = time.Now().UTC()
+		_ = reg.Save()
+	}
+}
+
+func messageBelongsToTab(msg state.Message, agentByID map[string]*state.Agent, tabBlockSet map[string]bool, sessionID, windowID, root, taskID string) bool {
 	if tabBlockSet[msg.FromBlock] || tabBlockSet[msg.ToBlock] {
+		return true
+	}
+	if taskID != "" && msg.TaskID != "" && msg.TaskID == taskID {
 		return true
 	}
 	for _, id := range []string{msg.FromBlock, msg.ToBlock} {
