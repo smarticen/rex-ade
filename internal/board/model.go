@@ -265,34 +265,27 @@ func Collect(opts CollectOptions) Snapshot {
 		return activeMembers[i].Alias < activeMembers[j].Alias
 	})
 
-	memberNames := make([]string, 0, len(roster.Members))
-	for name := range roster.Members {
-		memberNames = append(memberNames, name)
-	}
-	sort.Strings(memberNames)
-
-	var standbyMembers []MemberStatus
-	for _, name := range memberNames {
-		if seenAliases[strings.ToLower(name)] || activeByBase[strings.ToLower(name)] {
-			continue
+	if len(activeMembers) > 0 {
+		snap.Members = activeMembers
+		snap.ActiveCount = len(activeMembers)
+		snap.TotalCount = len(activeMembers)
+	} else {
+		if def, ok := roster.Members[roster.Lead]; ok {
+			snap.Members = []MemberStatus{{
+				Name:      roster.Lead,
+				Alias:     "@" + roster.Lead,
+				Lead:      true,
+				Active:    false,
+				Harness:   def.Harness,
+				Repo:      def.Repo,
+				Readonly:  def.Readonly,
+				Role:      def.Role,
+				Lifecycle: def.Lifecycle,
+			}}
 		}
-		def := roster.Members[name]
-		standbyMembers = append(standbyMembers, MemberStatus{
-			Name:      name,
-			Alias:     "@" + name,
-			Lead:      name == roster.Lead,
-			Active:    false,
-			Harness:   def.Harness,
-			Repo:      def.Repo,
-			Readonly:  def.Readonly,
-			Role:      def.Role,
-			Lifecycle: def.Lifecycle,
-		})
+		snap.ActiveCount = 0
+		snap.TotalCount = len(snap.Members)
 	}
-
-	snap.Members = append(activeMembers, standbyMembers...)
-	snap.ActiveCount = len(activeMembers)
-	snap.TotalCount = len(snap.Members)
 
 	// Annotate repos with assigned active member aliases.
 	for i := range snap.Repos {
@@ -355,31 +348,87 @@ func Collect(opts CollectOptions) Snapshot {
 		latestTo = canonicalEdgeEndpoint(last.To, roster.Members)
 	}
 
-	endpointActive := func(ep string) bool {
-		if ep == "user" || ep == "all" {
+	endpointVisible := func(ep string) bool {
+		if len(activeMembers) == 0 {
+			return ep == "user" || strings.EqualFold(ep, roster.Lead)
+		}
+		if ep == "user" {
 			return true
+		}
+		if ep == "all" {
+			return len(activeMembers) > 1
 		}
 		return activeByBase[strings.ToLower(ep)]
 	}
 
+	isRecentEdge := func(from, to string, bidirectional bool) bool {
+		if latestFrom == "" || latestTo == "" {
+			return false
+		}
+		sf := strings.ToLower(from)
+		st := strings.ToLower(to)
+		lf := strings.ToLower(latestFrom)
+		lt := strings.ToLower(latestTo)
+		return (sf == lf && st == lt) || (bidirectional && sf == lt && st == lf)
+	}
+
+	referenced := map[string]bool{}
 	for _, step := range steps {
+		if !endpointVisible(step.From) || !endpointVisible(step.To) {
+			continue
+		}
 		edge := WorkflowEdge{
 			From:          step.From,
 			To:            step.To,
 			Bidirectional: step.Bidirectional,
 			Label:         step.Label,
-			Active:        endpointActive(step.From) && endpointActive(step.To),
-		}
-		if latestFrom != "" && latestTo != "" {
-			sf := strings.ToLower(step.From)
-			st := strings.ToLower(step.To)
-			lf := strings.ToLower(latestFrom)
-			lt := strings.ToLower(latestTo)
-			if (sf == lf && st == lt) || (step.Bidirectional && sf == lt && st == lf) {
-				edge.Recent = true
-			}
+			Active:        len(activeMembers) > 0,
+			Recent:        isRecentEdge(step.From, step.To, step.Bidirectional),
 		}
 		snap.Workflow = append(snap.Workflow, edge)
+		referenced[strings.ToLower(step.From)] = true
+		referenced[strings.ToLower(step.To)] = true
+	}
+
+	leadName := roster.Lead
+	for _, m := range activeMembers {
+		if m.Lead {
+			leadName = baseMemberName(m.Name, roster.Members)
+			break
+		}
+	}
+
+	if len(activeMembers) > 1 && leadName != "" {
+		seenSynth := map[string]bool{}
+		for _, m := range activeMembers {
+			if m.Lead {
+				continue
+			}
+			base := baseMemberName(m.Name, roster.Members)
+			key := strings.ToLower(base)
+			if referenced[key] || referenced[strings.ToLower(m.Name)] || seenSynth[key] {
+				continue
+			}
+			seenSynth[key] = true
+			snap.Workflow = append(snap.Workflow, WorkflowEdge{
+				From:   leadName,
+				To:     base,
+				Label:  firstNonEmpty(m.Role, "collaborate"),
+				Active: true,
+				Recent: isRecentEdge(leadName, base, false),
+			})
+			referenced[key] = true
+		}
+	}
+
+	if len(snap.Workflow) == 0 && leadName != "" {
+		snap.Workflow = append(snap.Workflow, WorkflowEdge{
+			From:   "user",
+			To:     leadName,
+			Label:  "requirements & delivery",
+			Active: len(activeMembers) > 0,
+			Recent: isRecentEdge("user", leadName, false),
+		})
 	}
 
 	return snap
@@ -466,7 +515,7 @@ func fallbackTeam(reg *config.HarnessRegistry) *team.Team {
 	}
 	return &team.Team{
 		Version: 1,
-		Layout:  team.LayoutConfig{Mode: "sidebar", MaxPanes: 3, BoardRatio: 22},
+		Layout:  team.LayoutConfig{Mode: "sidebar", MaxPanes: 3, BoardRatio: 16},
 		Lead:    "architect",
 		Members: map[string]team.Member{
 			"architect": {Name: "architect", Harness: "agent", Role: "Coordinator"},

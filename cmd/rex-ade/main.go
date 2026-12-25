@@ -69,7 +69,8 @@ func main() {
 	case "start":
 		fs := flag.NewFlagSet("start", flag.ExitOnError)
 		noBoard := fs.Bool("no-board", false, "skip opening the leftmost collaboration workflow pane")
-		boardRatio := fs.Int("board-ratio", 0, "width percentage of leftmost workflow pane (10..45, default 22)")
+		boardRatio := fs.Int("board-ratio", 0, "width percentage of leftmost workflow pane (10..45, default 16)")
+		keepShell := fs.Bool("keep-shell", false, "keep the original launcher shell pane on the right")
 		parseFlags(fs, args)
 		if err := ensureRuntimeAssets(paths); err != nil {
 			fatal(err)
@@ -78,9 +79,13 @@ func main() {
 		if err != nil {
 			fatal(err)
 		}
+		if !*keepShell {
+			ignoreHangup()
+		}
 		started, err := sched.StartWithOptions(os.Getenv("REX_BLOCK"), root, fs.Args(), layout.StartOptions{
 			NoBoard:    *noBoard,
 			BoardRatio: *boardRatio,
+			KeepShell:  *keepShell,
 		})
 		for _, block := range started {
 			fmt.Printf("%s  %s\n", block.Label, block.ID)
@@ -773,7 +778,7 @@ func printUsage() {
 Usage:
   rex-ade setup [--rex-config-dir DIR] [--no-rex-config]  Install Rex plugin, hook, and SKILL.md
   rex-ade doctor [--write-harnesses] [--json]   Detect locally installed agent CLIs (codex, claude, agy, dsh, opencode, pi)
-  rex-ade start [--no-board] [--board-ratio N] [@role ...]  Start the workflow pane and lead in this Rex tab
+  rex-ade start [--no-board] [--board-ratio N] [--keep-shell] [@role ...]  Start the workflow sidebar and lead in this Rex tab
   rex-ade board [--once] [--json] [--no-color]  Show live repos, tab members, and team.md workflow
   rex-ade delegate @role "assignment"           Run one worker and return its report
   rex-ade open [dir]                            Open or focus project session (single-repo or multi-repo workspace)

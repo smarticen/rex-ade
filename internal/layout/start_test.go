@@ -45,33 +45,52 @@ func TestStartInManualTabs(testingContext *testing.T) {
 		testingContext.Fatal("duplicate team")
 	}
 	if len(client.requests) != 2 {
-		testingContext.Fatalf("expected board + lead splits, got %d", len(client.requests))
+		testingContext.Fatalf("expected lead + board splits, got %d", len(client.requests))
 	}
-	boardReq, leadReq := client.requests[0], client.requests[1]
-	if boardReq.Direction != "left" || boardReq.Ratio != 22 || boardReq.AnchorBlock != anchor.ID || boardReq.Focus || boardReq.Label != "workflow" || len(boardReq.Command) < 2 || boardReq.Command[1] != "board" {
+	leadReq, boardReq := client.requests[0], client.requests[1]
+	if leadReq.Direction != "left" || leadReq.Ratio != 72 || leadReq.AnchorBlock != anchor.ID || !leadReq.Focus || !strings.Contains(strings.Join(leadReq.Command, " "), "rex-ade send") || !strings.Contains(strings.Join(leadReq.Command, " "), "Workflow:") {
+		testingContext.Fatalf("unexpected lead split request: %+v", leadReq)
+	}
+	if boardReq.Direction != "left" || boardReq.Ratio != 16 || boardReq.AnchorBlock != started[0].ID || boardReq.Focus || boardReq.Label != "workflow" || len(boardReq.Command) < 2 || boardReq.Command[1] != "board" {
 		testingContext.Fatalf("unexpected board split request: %+v", boardReq)
 	}
-	if leadReq.Direction != "right" || leadReq.AnchorBlock != anchor.ID || !leadReq.Focus || !strings.Contains(strings.Join(leadReq.Command, " "), "rex-ade send") || !strings.Contains(strings.Join(leadReq.Command, " "), "Workflow:") {
-		testingContext.Fatalf("unexpected lead split request: %+v", leadReq)
+	if _, exists := client.Blocks[anchor.ID]; exists {
+		testingContext.Fatalf("expected launcher shell %s to be closed by default", anchor.ID)
+	}
+	if len(client.Resizes) < 2 {
+		testingContext.Fatalf("expected pre- and post-close board resizes, got %+v", client.Resizes)
+	}
+	for _, r := range client.Resizes {
+		if r.Direction != "horizontal" || r.AfterBlockID != started[0].ID || r.Ratio != 0.16 {
+			testingContext.Fatalf("unexpected initial resize call: %+v", r)
+		}
 	}
 	record, err := paths.RegisterProject(root)
 	if err != nil {
 		testingContext.Fatal(err)
 	}
+	resizesBeforeSpawn := len(client.Resizes)
 	spawned, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: session.ID, WindowID: first.ID, Member: "coder"})
 	if err != nil {
 		testingContext.Fatal(err)
 	}
-	if got := client.requests[len(client.requests)-1]; got.AnchorBlock != started[0].ID || got.Direction != "right" {
-		testingContext.Fatalf("expected worker anchored to lead, got %+v", got)
+	if got := client.requests[len(client.requests)-1]; got.AnchorBlock != started[0].ID || got.Direction != "right" || got.Ratio != 35 {
+		testingContext.Fatalf("expected worker anchored right of lead with ratio 35, got %+v", got)
+	}
+	spawnResizes := client.Resizes[resizesBeforeSpawn:]
+	if len(spawnResizes) != 2 || spawnResizes[0].BeforeBlockID != started[0].ID || spawnResizes[0].AfterBlockID != spawned.Block.ID || spawnResizes[0].Ratio != 0.65 || spawnResizes[1].AfterBlockID != started[0].ID || spawnResizes[1].Ratio != 0.16 {
+		testingContext.Fatalf("expected lead/worker (0.65) and board (0.16) resizes after spawn, got %+v", spawnResizes)
 	}
 	started = append(started, spawned.Block)
 	second, err := scheduler.Start(other.ID, root, []string{"@coder"})
 	if err != nil || len(second) != 2 {
 		testingContext.Fatal(second, err)
 	}
-	if len(client.Windows) != 2 || len(client.Sessions) != 1 || client.Blocks[anchor.ID] != anchor || client.Blocks[other.ID] != other {
-		testingContext.Fatal("changed existing panes")
+	if _, exists := client.Blocks[other.ID]; exists {
+		testingContext.Fatalf("expected launcher shell %s to be closed by default", other.ID)
+	}
+	if len(client.Windows) != 2 || len(client.Sessions) != 1 {
+		testingContext.Fatal("changed windows or sessions unexpectedly")
 	}
 	for _, request := range client.requests {
 		if len(request.Command) >= 2 && request.Command[1] == "board" {
@@ -135,7 +154,7 @@ func TestDelegateLifecycle(testingContext *testing.T) {
 		}
 		return client.CloseBlock(id)
 	})
-	if err != nil || report != "review passed" || len(client.Blocks) != 3 {
+	if err != nil || report != "review passed" || len(client.Blocks) != 2 {
 		testingContext.Fatal(report, err, len(client.Blocks))
 	}
 	_, err = scheduler.Delegate(lead.ID, "@coder", "fail", func(id string) error { return RunWorker(paths.StateDir, id, []string{root + "/missing", "test"}) })
@@ -234,6 +253,7 @@ func TestStartBoardOptions(t *testing.T) {
 	_, a1, _ := client.CreateWindow(session.ID, "w1", root, nil, nil)
 	_, a2, _ := client.CreateWindow(session.ID, "w2", root, nil, nil)
 	_, a3, _ := client.CreateWindow(session.ID, "w3", root, nil, nil)
+	_, a4, _ := client.CreateWindow(session.ID, "w4", root, nil, nil)
 
 	if _, err := scheduler.StartWithOptions(a1.ID, root, nil, StartOptions{BoardRatio: 80}); err == nil || len(client.requests) != 0 {
 		t.Fatalf("expected invalid board ratio error with no splits, err=%v reqs=%d", err, len(client.requests))
@@ -242,15 +262,38 @@ func TestStartBoardOptions(t *testing.T) {
 	if _, err := scheduler.StartWithOptions(a1.ID, root, nil, StartOptions{NoBoard: true}); err != nil {
 		t.Fatal(err)
 	}
-	if len(client.requests) != 1 || client.requests[0].Direction != "right" {
+	if len(client.requests) != 1 || client.requests[0].Direction != "left" || client.requests[0].Ratio != 72 {
 		t.Fatalf("expected only lead split with NoBoard=true, got %+v", client.requests)
+	}
+	if _, exists := client.Blocks[a1.ID]; exists {
+		t.Fatalf("expected launcher shell a1 to be closed by default")
 	}
 
 	if _, err := scheduler.StartWithOptions(a2.ID, root, nil, StartOptions{BoardRatio: 20}); err != nil {
 		t.Fatal(err)
 	}
-	if len(client.requests) != 3 || client.requests[1].Direction != "left" || client.requests[1].Ratio != 20 {
+	if len(client.requests) != 3 || client.requests[2].Direction != "left" || client.requests[2].Ratio != 20 {
 		t.Fatalf("expected custom ratio 20 board split, got %+v", client.requests)
+	}
+	if _, exists := client.Blocks[a2.ID]; exists {
+		t.Fatalf("expected launcher shell a2 to be closed by default")
+	}
+
+	resizesBeforeKeep := len(client.Resizes)
+	keepStarted, err := scheduler.StartWithOptions(a4.ID, root, nil, StartOptions{KeepShell: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := client.Blocks[a4.ID]; !exists {
+		t.Fatalf("expected launcher shell a4 to stay open with KeepShell=true")
+	}
+	keepResizes := client.Resizes[resizesBeforeKeep:]
+	if len(keepResizes) != 2 || keepResizes[0].BeforeBlockID != keepStarted[0].ID || keepResizes[0].AfterBlockID != a4.ID || keepResizes[0].Ratio != 0.76 {
+		t.Fatalf("expected outer keep-shell resize 0.76, got %+v", keepResizes)
+	}
+	wantInner := 0.16 / 0.76
+	if keepResizes[1].AfterBlockID != keepStarted[0].ID || keepResizes[1].Ratio != wantInner {
+		t.Fatalf("expected inner board resize %v, got %+v", wantInner, keepResizes[1])
 	}
 
 	rec, err := paths.RegisterProject(root)
@@ -277,7 +320,10 @@ members:
 	if _, err := scheduler.Start(a3.ID, root, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(client.requests)-before != 1 || client.requests[before].Direction != "right" {
+	if len(client.requests)-before != 1 || client.requests[before].Direction != "left" {
 		t.Fatalf("expected team.md board=false to skip board split, got %+v", client.requests[before:])
+	}
+	if _, exists := client.Blocks[a3.ID]; exists {
+		t.Fatalf("expected launcher shell a3 to be closed by default")
 	}
 }

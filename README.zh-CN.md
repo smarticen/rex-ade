@@ -42,16 +42,17 @@ rex-ade start
 
 标签页会自动形成清晰的三栏布局：
 
-- **最左侧窄窗格（`workflow`）**：实时运行 `rex-ade board`，展示项目仓库与分支、当前标签页活跃/待命成员、`team.md` 协作流程以及最近消息动态。
-- **原终端**：保留给你正常执行命令。
-- **右侧窗格（`@architect`）**：协调者启动并等待你的需求。
+- **最左侧窄侧边栏（`workflow`）**：实时运行 `rex-ade board`（默认宽度占比 `16%`），展示项目仓库与分支、**当前标签页已启动的活跃成员**（首次启动默认仅显示 `@architect`）、对应协作流程以及最近消息动态；成员被拉起后动态显示。
+- **中间主工作区（`@architect`）**：协调者启动并占据主要视野。原启动终端会在成功启动后自动关闭（传入 `--keep-shell` 可将其保留在最右侧）。
+- **右侧成员列**：由协调者拉起的队友在 `@architect` 右侧展开，形成 `[ workflow 侧边栏 | @architect（居中主区） | 成员列 ]`，同时保持左侧栏窄宽度。
 
 常用可选参数：
 
 ```sh
 rex-ade start @coder @reviewer      # 同时启动指定成员
-rex-ade start --board-ratio 20      # 调整最左侧流程窗格宽度占比（10..45%，默认 22）
-rex-ade start --no-board            # 跳过打开最左侧流程窗格
+rex-ade start --board-ratio 18      # 调整最左侧流程侧边栏宽度占比（10..45%，默认 16）
+rex-ade start --keep-shell          # 在最右侧保留原启动终端窗格
+rex-ade start --no-board            # 跳过打开最左侧流程侧边栏
 ```
 
 直接输入你的需求：
@@ -71,7 +72,7 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
-  board_ratio: 22          # 设为 board: false 可默认关闭流程窗格
+  board_ratio: 16          # 设为 board: false 可默认关闭流程窗格
 lead: architect
 members:
   architect:

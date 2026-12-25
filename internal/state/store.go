@@ -14,6 +14,8 @@ type Agent struct {
 	SubmittedAt                                                            time.Time
 	Parent, Assignment                                                     string
 	Block, Session, Window, Project, Root, Task, Alias, Lifecycle, Harness string
+	BoardBlock                                                             string `json:"BoardBlock,omitempty"`
+	BoardRatio                                                             int    `json:"BoardRatio,omitempty"`
 	Lead, Manual, Released, Awaiting                                       bool
 	Phase, Result                                                          string
 	Updated                                                                time.Time

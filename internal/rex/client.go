@@ -73,6 +73,7 @@ type Client interface {
 	ListBlocks(sessionID, windowID string) ([]Block, error)
 	GetBlock(blockID string) (Block, error)
 	SplitBlock(req SplitRequest) (Block, error)
+	ResizePane(sessionID, direction, beforeBlockID, afterBlockID string, ratio float64) error
 	CloseBlock(blockID string) error
 	SetBlockLabel(blockID, label string) error
 
@@ -304,6 +305,35 @@ func (client *CLIClient) CreateWindow(session, label, cwd string, command []stri
 	return window, block, err
 }
 func (client *CLIClient) SplitBlock(req SplitRequest) (Block, error) { return client.launch(req) }
+func (client *CLIClient) ResizePane(sessionID, direction, beforeBlockID, afterBlockID string, ratio float64) error {
+	if sessionID == "" {
+		return fmt.Errorf("explicit session required")
+	}
+	if beforeBlockID == "" || afterBlockID == "" {
+		return fmt.Errorf("explicit before and after blocks required")
+	}
+	if beforeBlockID == afterBlockID {
+		return fmt.Errorf("before and after blocks must differ")
+	}
+	if direction != "horizontal" && direction != "vertical" {
+		return fmt.Errorf("invalid resize direction %q", direction)
+	}
+	if ratio <= 0 || ratio >= 1 {
+		return fmt.Errorf("resize ratio must be between 0 and 1, got %v", ratio)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"session_id":      sessionID,
+		"direction":       direction,
+		"before_block_id": beforeBlockID,
+		"after_block_id":  afterBlockID,
+		"ratio":           ratio,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = client.run("", "api", "call", "-s", sessionID, "session.resize_pane", string(payload))
+	return err
+}
 func (client *CLIClient) CloseWindow(id string) error {
 	_, err := client.run("", "window", "close", id)
 	return err
@@ -338,12 +368,22 @@ func (client *CLIClient) CaptureBlock(id string) (string, error) {
 	return string(raw), err
 }
 
+// ResizeCall records a ResizePane invocation on MockClient.
+type ResizeCall struct {
+	SessionID     string
+	Direction     string
+	BeforeBlockID string
+	AfterBlockID  string
+	Ratio         float64
+}
+
 // MockClient is an in-memory Rex client for unit tests.
 type MockClient struct {
 	Sessions map[string]Session
 	Windows  map[string]Window
 	Blocks   map[string]Block
 	Sent     map[string][]string
+	Resizes  []ResizeCall
 	Focused  string
 	nextID   int
 }
@@ -437,6 +477,32 @@ func (m *MockClient) SplitBlock(req SplitRequest) (Block, error) {
 	}
 	m.Blocks[b.ID] = b
 	return b, nil
+}
+
+func (m *MockClient) ResizePane(sessionID, direction, beforeBlockID, afterBlockID string, ratio float64) error {
+	if sessionID == "" || beforeBlockID == "" || afterBlockID == "" || beforeBlockID == afterBlockID {
+		return fmt.Errorf("invalid resize target")
+	}
+	if direction != "horizontal" && direction != "vertical" {
+		return fmt.Errorf("invalid resize direction %q", direction)
+	}
+	if ratio <= 0 || ratio >= 1 {
+		return fmt.Errorf("resize ratio must be between 0 and 1, got %v", ratio)
+	}
+	if _, ok := m.Blocks[beforeBlockID]; !ok {
+		return fmt.Errorf("block %q not found", beforeBlockID)
+	}
+	if _, ok := m.Blocks[afterBlockID]; !ok {
+		return fmt.Errorf("block %q not found", afterBlockID)
+	}
+	m.Resizes = append(m.Resizes, ResizeCall{
+		SessionID:     sessionID,
+		Direction:     direction,
+		BeforeBlockID: beforeBlockID,
+		AfterBlockID:  afterBlockID,
+		Ratio:         ratio,
+	})
+	return nil
 }
 
 func (m *MockClient) CloseBlock(blockID string) error {

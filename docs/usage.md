@@ -30,7 +30,7 @@ rex-ade team validate
 [团队模板](../templates/default-team.md)展示字段结构，包括：
 
 - `layout.board`: 设为 `false` 可默认关闭 `rex-ade start` 打开的最左侧流程窗格（默认为 `true`）。
-- `layout.board_ratio`: 最左侧流程窗格宽度百分比，范围 `10..45`，默认 `22`。
+- `layout.board_ratio`: 最左侧流程侧边栏宽度百分比，范围 `10..45`，默认 `16`。
 - `workflow`: 标准化协作流向列表。支持箭头写法（`"architect -> coder: assign & scope"`、`"coder <-> reviewer: discuss & review"`，兼容 `→`/`↔` 与 `|` 分隔说明）和结构化写法（`from`、`to`、`label`/`via`/`note`、`bidirectional`/`mode`）。`rex-ade team validate` 会检查端点是否存在、禁止自环与对 `all` 使用双向箭头。
 
 把模型改为账号可用的名称。需要自定义启动参数时，参考 [harnesses.toml](../templates/harnesses.toml)。
@@ -47,7 +47,7 @@ rex-ade team validate
 
 ## 日常使用
 
-新标签页中运行 `rex-ade start`，会自动在最左侧打开窄宽度 `workflow` 流程窗格（运行 `rex-ade board`），保留原终端并在右侧启动协调者。`rex-ade start @coder` 会同时打开指定队友；`--board-ratio 20` 可调整左侧宽度，`--no-board` 可跳过打开流程窗格。以下命令供 Agent 或排障使用。
+新标签页中运行 `rex-ade start`，会先将协调者拆到原终端左侧，再在协调者左侧打开窄宽度 `workflow` 侧边栏（默认 `16%`，运行 `rex-ade board`，仅显示当前标签页已启动成员与相关协作流，首次启动默认只有协调者），并自动关闭原启动终端让协调者占据主工作区。后续由协调者拉起的成员会在协调者右侧展开，形成 `[ workflow | @architect（居中主区） | 成员列 ]`，并通过 `session.resize_pane` 维持侧边栏和主区比例。`rex-ade start @coder` 会同时打开指定队友；`--board-ratio 18` 可调整左侧宽度，`--keep-shell` 可在最右侧保留原终端，`--no-board` 可跳过打开流程侧边栏。以下命令供 Agent 或排障使用。
 
 | 命令 | 用途 |
 | --- | --- |

@@ -42,16 +42,17 @@ rex-ade start
 
 Your tab is laid out automatically:
 
-- **Leftmost narrow pane (`workflow`)**: live `rex-ade board` view showing project repositories & branches, active/standby tab members, the standardized collaboration flow from `team.md`, and recent messages.
-- **Original terminal**: untouched for your normal shell commands.
-- **Right pane (`@architect`)**: coordinator agent ready for your prompt.
+- **Leftmost narrow sidebar (`workflow`)**: live `rex-ade board` view (default `16%` width) showing project repositories & branches, **only the active members currently in this tab** (starting with `@architect` only), active collaboration routes, and recent messages. Teammates appear dynamically as the lead spawns them.
+- **Main center pane (`@architect`)**: coordinator agent occupies the primary workspace. The original launcher shell pane closes automatically on success (pass `--keep-shell` to keep it on the right).
+- **Right column (spawned teammates)**: peers spawned by the lead open to the right of `@architect`, forming `[ workflow | @architect (center) | teammates ]` while keeping the sidebar narrow.
 
 Optional flags:
 
 ```sh
 rex-ade start @coder @reviewer      # Start coordinator and specific teammates immediately
-rex-ade start --board-ratio 20      # Adjust leftmost workflow pane width (10..45%, default 22)
-rex-ade start --no-board            # Skip opening the leftmost workflow pane
+rex-ade start --board-ratio 18      # Adjust leftmost workflow sidebar width (10..45%, default 16)
+rex-ade start --keep-shell          # Keep the original launcher shell pane on the right
+rex-ade start --no-board            # Skip opening the leftmost workflow sidebar
 ```
 
 Then describe what you want:
@@ -71,7 +72,7 @@ layout:
   mode: sidebar
   max_panes: 3
   default_worktree: false
-  board_ratio: 22          # set board: false to disable the workflow pane
+  board_ratio: 16          # set board: false to disable the workflow pane
 lead: architect
 members:
   architect:
