@@ -28,6 +28,9 @@ func TestOpenManagerLayerCreatesFloatingLayer(t *testing.T) {
 	t.Setenv("REX_ADE_STATE_DIR", paths.StateDir)
 	t.Setenv("REX_ADE_CONFIG_DIR", paths.ConfigDir)
 	t.Setenv("REX_ADE_ROOT", root)
+	t.Setenv("REX_CLIENT", "client:app")
+	t.Setenv("REX_ADE_THEME", "light")
+	t.Setenv("NO_COLOR", "1")
 
 	opts := manageOptions{
 		SessionID: ses.ID,
@@ -60,6 +63,12 @@ func TestOpenManagerLayerCreatesFloatingLayer(t *testing.T) {
 	}
 	if req.Cwd != wantRoot {
 		t.Fatalf("cwd = %q, want %q", req.Cwd, wantRoot)
+	}
+	if req.Env["REX_ADE_THEME"] != "light" || req.Env["NO_COLOR"] != "1" {
+		t.Fatal("floating manager ignored terminal style")
+	}
+	if req.Env["REX_CLIENT"] != "client:app" || req.Env["REX_BLOCK"] != "" {
+		t.Fatal("lost invoking app or copied source identity", req.Env)
 	}
 	if req.Env["REX_ADE_STATE_DIR"] != paths.StateDir || req.Env["REX_ADE_CONFIG_DIR"] != paths.ConfigDir {
 		t.Fatalf("env missing ade dirs: %+v", req.Env)
@@ -137,14 +146,14 @@ func TestMaybeOpenManagerSkipsWithoutTerminal(t *testing.T) {
 func TestManagerInitialSelection(t *testing.T) {
 	cases := []struct {
 		opts  manageOptions
-		tab   tui.ManagerTab
+		tab   tui.TreeFocus
 		scope tui.Scope
 	}{
-		{manageOptions{}, tui.TabTasks, tui.ScopeAll},
-		{manageOptions{Tab: "projects"}, tui.TabProjects, tui.ScopeAll},
-		{manageOptions{Tab: "PROJECTS", Scope: "closed"}, tui.TabProjects, tui.ScopeClosed},
-		{manageOptions{Scope: "here"}, tui.TabTasks, tui.ScopeHere},
-		{manageOptions{Scope: "active"}, tui.TabTasks, tui.ScopeActive},
+		{manageOptions{}, tui.FocusTask, tui.ScopeAll},
+		{manageOptions{Tab: "projects"}, tui.FocusProject, tui.ScopeAll},
+		{manageOptions{Tab: "PROJECTS", Scope: "closed"}, tui.FocusProject, tui.ScopeClosed},
+		{manageOptions{Scope: "here"}, tui.FocusTask, tui.ScopeHere},
+		{manageOptions{Scope: "active"}, tui.FocusTask, tui.ScopeActive},
 	}
 	for _, tc := range cases {
 		tab, scope := managerInitialSelection(tc.opts)
@@ -299,5 +308,27 @@ func TestManagerScopeForTaskList(t *testing.T) {
 		if scope != tc.scope || ok != tc.ok {
 			t.Fatalf("managerScopeForTaskList(%q, %v, %v) = (%q, %v), want (%q, %v)", tc.status, tc.here, tc.all, scope, ok, tc.scope, tc.ok)
 		}
+	}
+}
+
+func TestReusedManagerAcceptsExplicitRootWithoutResettingView(t *testing.T) {
+	s, c, lead, _ := paletteFixture(t)
+	opts := manageOptions{StateDir: s.Paths.StateDir, SessionID: lead.SessionID, WindowID: lead.WindowID, Root: t.TempDir(), Quiet: true, RootSet: true}
+	if err := openManagerLayer(c, opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.Root = t.TempDir()
+	if err := openManagerLayer(c, opts); err != nil {
+		t.Fatal(err)
+	}
+	layers, err := c.ListFloatingLayers(lead.SessionID, lead.WindowID)
+	if err != nil || len(layers) != 1 {
+		t.Fatal(layers, err)
+	}
+	request, ok := consumeNavigation(navigationPath(opts.StateDir, layers[0].Blocks[0].ID))
+	got, dir := request.Focus, request.Root
+	want, _ := config.ResolveProjectRoot(opts.Root)
+	if !ok || got != tui.KeepFocus || dir != want {
+		t.Fatal(got, dir, ok)
 	}
 }

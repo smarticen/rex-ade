@@ -70,125 +70,91 @@ func (r Resolved) EnvScope() string {
 //  4. Existing project-level team.md (ProjectTeamFilePath)
 //  5. Default target when neither exists: project-level path (Exists=false)
 func Resolve(opts ResolveOptions) (Resolved, error) {
-	forcedScope, err := NormalizeScope(opts.Scope)
+	forced, err := NormalizeScope(opts.Scope)
 	if err != nil {
 		return Resolved{}, err
 	}
-
-	projectPath := ""
-	if opts.Paths.TeamsDir != "" && strings.TrimSpace(opts.ProjectKey) != "" {
-		projectPath = opts.Paths.ProjectTeamFilePath(strings.TrimSpace(opts.ProjectKey))
-	}
-
-	defaultSessionPath := ""
-	if opts.Paths.TeamsDir != "" && strings.TrimSpace(opts.ProjectKey) != "" && strings.TrimSpace(opts.TaskID) != "" {
-		defaultSessionPath = opts.Paths.TaskTeamFilePath(strings.TrimSpace(opts.ProjectKey), strings.TrimSpace(opts.TaskID))
-	}
-
-	taskTeamFile := strings.TrimSpace(opts.TaskTeamFile)
-	// Never treat the project-level path as a session override if a legacy record ever stored it.
-	if taskTeamFile != "" && projectPath != "" && filepath.Clean(taskTeamFile) == filepath.Clean(projectPath) {
-		taskTeamFile = ""
-	}
-
-	sessionPath := taskTeamFile
-	if sessionPath == "" {
-		sessionPath = defaultSessionPath
+	key, task := strings.TrimSpace(opts.ProjectKey), strings.TrimSpace(opts.TaskID)
+	r := Resolved{SessionPath: strings.TrimSpace(opts.TaskTeamFile)}
+	var standardSession string
+	if opts.Paths.TeamsDir != "" && key != "" {
+		if !validKey(key) {
+			return Resolved{}, fmt.Errorf("invalid project key %q", key)
+		}
+		r.ProjectPath = opts.Paths.ProjectTeamFilePath(key)
+		if task != "" {
+			standardSession = opts.Paths.TaskTeamFilePath(key, task)
+		}
+		// Legacy records sometimes saved the project path as a task override.
+		if r.SessionPath == "" || filepath.Clean(r.SessionPath) == filepath.Clean(r.ProjectPath) {
+			r.SessionPath = standardSession
+		}
 	}
 
 	if explicit := strings.TrimSpace(opts.ExplicitFile); explicit != "" {
-		abs, absErr := filepath.Abs(explicit)
-		if absErr != nil {
-			return Resolved{}, absErr
+		path, err := filepath.Abs(explicit)
+		if err != nil {
+			return Resolved{}, err
 		}
-		return Resolved{
-			Path:        abs,
-			Scope:       ScopeExplicit,
-			Exists:      fileExists(abs),
-			ProjectPath: projectPath,
-			SessionPath: sessionPath,
-		}, nil
+		return r.selectFile(path, ScopeExplicit)
 	}
-
-	switch forcedScope {
+	switch forced {
 	case ScopeProject:
-		if projectPath == "" {
+		if r.ProjectPath == "" {
 			return Resolved{}, fmt.Errorf("cannot resolve project team.md: project context unavailable (pass --file <path>)")
 		}
-		return Resolved{
-			Path:        projectPath,
-			Scope:       ScopeProject,
-			Exists:      fileExists(projectPath),
-			ProjectPath: projectPath,
-			SessionPath: sessionPath,
-		}, nil
-
+		return r.selectFile(r.ProjectPath, ScopeProject)
 	case ScopeSession:
-		if sessionPath == "" {
+		if r.SessionPath == "" {
 			return Resolved{}, fmt.Errorf("cannot resolve session team.md: run inside a rex-ade task tab or pass --file <path>")
 		}
-		return Resolved{
-			Path:        sessionPath,
-			Scope:       ScopeSession,
-			Exists:      fileExists(sessionPath),
-			ProjectPath: projectPath,
-			SessionPath: sessionPath,
-		}, nil
+		return r.selectFile(r.SessionPath, ScopeSession)
 	}
-
-	// Automatic resolution: existing session > existing project > project default.
-	if sessionPath != "" && fileExists(sessionPath) {
-		return Resolved{
-			Path:        sessionPath,
-			Scope:       ScopeSession,
-			Exists:      true,
-			ProjectPath: projectPath,
-			SessionPath: sessionPath,
-		}, nil
+	if r.SessionPath != "" {
+		selected, err := r.selectFile(r.SessionPath, ScopeSession)
+		if err != nil || selected.Exists || r.ProjectPath == "" {
+			return selected, err
+		}
 	}
-	if defaultSessionPath != "" && defaultSessionPath != sessionPath && fileExists(defaultSessionPath) {
-		return Resolved{
-			Path:        defaultSessionPath,
-			Scope:       ScopeSession,
-			Exists:      true,
-			ProjectPath: projectPath,
-			SessionPath: defaultSessionPath,
-		}, nil
+	if standardSession != "" && standardSession != r.SessionPath {
+		selected, err := r.selectFile(standardSession, ScopeSession)
+		if err != nil || selected.Exists {
+			return selected, err
+		}
 	}
-	if projectPath != "" && fileExists(projectPath) {
-		return Resolved{
-			Path:        projectPath,
-			Scope:       ScopeProject,
-			Exists:      true,
-			ProjectPath: projectPath,
-			SessionPath: sessionPath,
-		}, nil
+	if r.ProjectPath != "" {
+		return r.selectFile(r.ProjectPath, ScopeProject)
 	}
-	if projectPath != "" {
-		return Resolved{
-			Path:        projectPath,
-			Scope:       ScopeProject,
-			Exists:      false,
-			ProjectPath: projectPath,
-			SessionPath: sessionPath,
-		}, nil
-	}
-	if sessionPath != "" {
-		return Resolved{
-			Path:        sessionPath,
-			Scope:       ScopeSession,
-			Exists:      false,
-			ProjectPath: projectPath,
-			SessionPath: sessionPath,
-		}, nil
-	}
-	return Resolved{}, fmt.Errorf("no team.md context available; run inside a project directory or rex-ade task tab, or pass --file <path>")
+	return Resolved{}, fmt.Errorf("no team.md context available, run inside a project directory or rex-ade task tab, or pass --file <path>")
 }
 
-func fileExists(path string) bool {
-	if path == "" {
-		return false
+func validKey(key string) bool {
+	return key != "" && key != "." && key != ".." && filepath.Base(key) == key && !strings.ContainsAny(key, "/\\")
+}
+
+// An inaccessible override is different from a missing one. Falling through
+// to the project file in that case could edit the wrong team.
+func (r Resolved) selectFile(path string, scope Scope) (Resolved, error) {
+	r.Path, r.Scope = path, scope
+	if scope == ScopeSession {
+		r.SessionPath = path
 	}
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return r, nil
+	}
+	if err != nil {
+		return Resolved{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(path)
+		if err != nil {
+			return Resolved{}, err
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return Resolved{}, fmt.Errorf("team path is not a regular file: %s", path)
+	}
+	r.Exists = true
+	return r, nil
 }

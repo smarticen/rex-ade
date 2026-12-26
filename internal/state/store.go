@@ -1,199 +1,17 @@
 package state
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/gofrs/flock"
-	"github.com/smarticen/rex-ade/internal/rex"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/gofrs/flock"
 )
-
-const (
-	TaskStatusActive   = "active"
-	TaskStatusClosed   = "closed"
-	TaskStatusArchived = "archived"
-)
-
-type Agent struct {
-	SubmittedAt                                                            time.Time
-	Parent, Assignment                                                     string
-	Block, Session, Window, Project, Root, Task, Alias, Lifecycle, Harness string
-	TaskID                                                                 string `json:"TaskID,omitempty"`
-	PaneToken                                                              string `json:"PaneToken,omitempty"`
-	AgentSessionID                                                         string `json:"AgentSessionID,omitempty"`
-	Model                                                                  string `json:"Model,omitempty"`
-	Reasoning                                                              string `json:"Reasoning,omitempty"`
-	Permission                                                             string `json:"Permission,omitempty"`
-	WorkDir                                                                string `json:"WorkDir,omitempty"`
-	Repo                                                                   string `json:"Repo,omitempty"`
-	BoardBlock                                                             string `json:"BoardBlock,omitempty"`
-	BoardRatio                                                             int    `json:"BoardRatio,omitempty"`
-	Lead, Manual, Released, Awaiting                                       bool
-	Phase, Result                                                          string
-	Updated                                                                time.Time
-}
-
-func (agent *Agent) Matches(block rex.Block) bool {
-	return agent != nil && !agent.Released && agent.Block != "" && agent.Block == block.ID && agent.Window == block.WindowID && agent.Session == block.SessionID && agent.Alias == block.Label
-}
-func (agent *Agent) Transition(phase, result string) error {
-	if agent.Released || agent.Phase == "completed" || agent.Phase == "failed" {
-		return fmt.Errorf("assignment already closed")
-	}
-	switch phase {
-	case "accepted":
-		if agent.Phase != "ready" {
-			return fmt.Errorf("assignment already accepted")
-		}
-	case "working":
-	case "blocked", "completed", "failed":
-		if result == "" {
-			return fmt.Errorf("reason or result required")
-		}
-	default:
-		return fmt.Errorf("invalid phase %q", phase)
-	}
-	agent.Phase, agent.Result, agent.Updated = phase, result, time.Now().UTC()
-	return nil
-}
-
-type Message struct {
-	Group                                                               string
-	TaskID                                                              string `json:"TaskID,omitempty"`
-	Mode                                                                string `json:"Mode,omitempty"` // "", "auto", "steer", "queue"
-	ID, FromBlock, FromAlias, ToBlock, ToAlias, Body, InReplyTo, Status string
-	ExpectReply                                                         bool
-	CreatedAt                                                           time.Time
-}
-
-// TaskLayout captures the layout geometry of a task tab so it can be restored accurately.
-type TaskLayout struct {
-	ShowBoard       bool    `json:"show_board"`
-	BoardBlock      string  `json:"board_block,omitempty"`
-	BoardRatio      int     `json:"board_ratio,omitempty"`
-	KeepShell       bool    `json:"keep_shell,omitempty"`
-	LeadWorkerRatio float64 `json:"lead_worker_ratio,omitempty"`
-}
-
-// TaskPane snapshots one managed agent pane belonging to a task tab.
-type TaskPane struct {
-	Order          int       `json:"order"`
-	Alias          string    `json:"alias"`
-	Member         string    `json:"member"`
-	Lead           bool      `json:"lead,omitempty"`
-	Harness        string    `json:"harness"`
-	Model          string    `json:"model,omitempty"`
-	Reasoning      string    `json:"reasoning,omitempty"`
-	Permission     string    `json:"permission,omitempty"`
-	Lifecycle      string    `json:"lifecycle,omitempty"`
-	Repo           string    `json:"repo,omitempty"`
-	WorkDir        string    `json:"work_dir,omitempty"`
-	ContextFile    string    `json:"context_file,omitempty"`
-	BlockID        string    `json:"block_id,omitempty"`
-	PaneToken      string    `json:"pane_token,omitempty"`
-	AgentSessionID string    `json:"agent_session_id,omitempty"`
-	StartedAt      time.Time `json:"started_at,omitempty"`
-	Closed         bool      `json:"closed,omitempty"`
-}
-
-// Task is a first-class resumable task bound to a Rex tab and its agent panes.
-type Task struct {
-	ID          string     `json:"id"`
-	Name        string     `json:"name,omitempty"`
-	Project     string     `json:"project"`
-	Root        string     `json:"root"`
-	WorkDir     string     `json:"work_dir,omitempty"`
-	TeamFile    string     `json:"team_file,omitempty"`
-	SessionID   string     `json:"session_id,omitempty"`
-	WindowID    string     `json:"window_id,omitempty"`
-	Manual      bool       `json:"manual,omitempty"`
-	Status      string     `json:"status"`
-	Layout      TaskLayout `json:"layout"`
-	Panes       []TaskPane `json:"panes,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-	ClosedAt    time.Time  `json:"closed_at,omitempty"`
-	ResumedAt   time.Time  `json:"resumed_at,omitempty"`
-	ResumeCount int        `json:"resume_count,omitempty"`
-}
-
-// DisplayName returns the human-friendly label for a task.
-func (t *Task) DisplayName() string {
-	if t == nil {
-		return ""
-	}
-	if t.Name != "" {
-		return t.Name
-	}
-	return t.ID
-}
-
-// ResumablePanes returns lead first followed by workers ordered by creation order.
-// When includeClosed is false, panes closed individually while the tab remained open are skipped.
-func (t *Task) ResumablePanes(includeClosed bool) []TaskPane {
-	if t == nil || len(t.Panes) == 0 {
-		return nil
-	}
-	var out []TaskPane
-	for _, p := range t.Panes {
-		if !includeClosed && p.Closed {
-			continue
-		}
-		out = append(out, p)
-	}
-	// Safety fallback: if somehow every pane was marked closed, preserve the lead pane.
-	if len(out) == 0 {
-		for _, p := range t.Panes {
-			if p.Lead {
-				out = append(out, p)
-				break
-			}
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Lead != out[j].Lead {
-			return out[i].Lead
-		}
-		return out[i].Order < out[j].Order
-	})
-	return out
-}
-
-// ActivePaneCount counts panes that were not closed individually prior to tab close.
-func (t *Task) ActivePaneCount() int {
-	if t == nil {
-		return 0
-	}
-	n := 0
-	for _, p := range t.Panes {
-		if !p.Closed {
-			n++
-		}
-	}
-	return n
-}
-
-// LinkedSessionCount returns (linked, total) over non-closed panes.
-func (t *Task) LinkedSessionCount() (int, int) {
-	if t == nil {
-		return 0, 0
-	}
-	linked, total := 0, 0
-	for _, p := range t.Panes {
-		if p.Closed {
-			continue
-		}
-		total++
-		if p.AgentSessionID != "" {
-			linked++
-		}
-	}
-	return linked, total
-}
 
 type Registry struct {
 	Agents   map[string]*Agent
@@ -203,100 +21,7 @@ type Registry struct {
 	Results  []Agent
 	path     string
 	lock     *flock.Flock
-}
-
-// NextTaskID returns base if unused, otherwise base-2, base-3, ...
-func (registry *Registry) NextTaskID(base string) string {
-	base = strings.TrimSpace(base)
-	if base == "" {
-		base = "task"
-	}
-	if _, exists := registry.Tasks[base]; !exists {
-		return base
-	}
-	for i := 2; ; i++ {
-		cand := fmt.Sprintf("%s-%d", base, i)
-		if _, exists := registry.Tasks[cand]; !exists {
-			return cand
-		}
-	}
-}
-
-// FindTask locates a task by exact ID, exact case-insensitive Name, exact WindowID,
-// or unique prefix of ID or Name.
-func (registry *Registry) FindTask(query string) (*Task, error) {
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return nil, fmt.Errorf("task identifier required")
-	}
-	if t, ok := registry.Tasks[q]; ok && t != nil {
-		return t, nil
-	}
-	var nameMatches, winMatches, prefixMatches []*Task
-	ql := strings.ToLower(q)
-	for _, t := range registry.Tasks {
-		if t == nil {
-			continue
-		}
-		if t.Name != "" && strings.EqualFold(t.Name, q) {
-			nameMatches = append(nameMatches, t)
-			continue
-		}
-		if t.WindowID != "" && t.WindowID == q {
-			winMatches = append(winMatches, t)
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(t.ID), ql) || (t.Name != "" && strings.HasPrefix(strings.ToLower(t.Name), ql)) {
-			prefixMatches = append(prefixMatches, t)
-		}
-	}
-	for _, group := range [][]*Task{nameMatches, winMatches, prefixMatches} {
-		if len(group) == 1 {
-			return group[0], nil
-		}
-		if len(group) > 1 {
-			// Prefer the single active match if unambiguous.
-			var active []*Task
-			for _, t := range group {
-				if t.Status == TaskStatusActive {
-					active = append(active, t)
-				}
-			}
-			if len(active) == 1 {
-				return active[0], nil
-			}
-			ids := make([]string, 0, len(group))
-			for _, t := range group {
-				ids = append(ids, t.ID)
-			}
-			sort.Strings(ids)
-			return nil, fmt.Errorf("ambiguous task %q matches: %s", q, strings.Join(ids, ", "))
-		}
-	}
-	return nil, fmt.Errorf("task %q not found", q)
-}
-
-// FindTaskByWindow finds the task bound to (sessionID, windowID), preferring active over closed.
-func (registry *Registry) FindTaskByWindow(sessionID, windowID string) *Task {
-	if windowID == "" {
-		return nil
-	}
-	var best *Task
-	for _, t := range registry.Tasks {
-		if t == nil || t.WindowID != windowID {
-			continue
-		}
-		if sessionID != "" && t.SessionID != sessionID {
-			continue
-		}
-		if t.Status == TaskStatusActive {
-			return t
-		}
-		if best == nil || t.UpdatedAt.After(best.UpdatedAt) {
-			best = t
-		}
-	}
-	return best
+	migrated bool
 }
 
 func (registry *Registry) FinishTurn(agent *Agent, phase, detail string) error {
@@ -320,40 +45,139 @@ func (registry *Registry) Pending(id string) *Message {
 	}
 	return nil
 }
+
+// Snapshot reads the last committed registry without taking the writer lock.
+// Write replaces registry.json atomically, so a reader never sees a partial save.
+// The returned registry is detached and cannot be saved.
+func Snapshot(root string) (*Registry, error) {
+	if root == "" {
+		return nil, fmt.Errorf("empty state directory")
+	}
+	reg := &Registry{path: filepath.Join(root, "registry.json")}
+	raw, err := os.ReadFile(reg.path)
+	if os.IsNotExist(err) {
+		reg.Agents = make(map[string]*Agent)
+		reg.Sessions = make(map[string]string)
+		reg.Tasks = make(map[string]*Task)
+		return reg, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("read %s: invalid UTF-8", reg.path)
+	}
+	if err := json.Unmarshal(raw, reg); err != nil {
+		return nil, fmt.Errorf("read %s: %w", reg.path, err)
+	}
+	if reg.Tasks == nil {
+		reg.Tasks = map[string]*Task{}
+	}
+	if err := reg.validate(); err != nil {
+		return nil, err
+	}
+	reg.migrated = reg.migrateLegacy()
+	return reg, nil
+}
+
+// Guard both ends of the transaction. A bad update must not replace the last
+// usable snapshot with a file the next command cannot open.
+func (reg *Registry) validate() error {
+	if reg.Agents == nil || reg.Sessions == nil {
+		return fmt.Errorf("invalid registry")
+	}
+	for id, agent := range reg.Agents {
+		if agent == nil || id != agent.Block || id == "" || agent.Window == "" || agent.Session == "" || agent.Alias == "" {
+			return fmt.Errorf("invalid agent record %q", id)
+		}
+	}
+	for id, t := range reg.Tasks {
+		if id == "" || t == nil || t.ID != id {
+			return fmt.Errorf("invalid task record %q", id)
+		}
+		switch t.Status {
+		case TaskStatusActive, TaskStatusClosed, TaskStatusArchived, "inactive":
+		default:
+			return fmt.Errorf("invalid status for task %q", id)
+		}
+	}
+	return nil
+}
+
+// Open starts a write transaction. Always defer Close, including on Save errors.
 func Open(root string) (*Registry, error) {
+	return OpenContext(context.Background(), root)
+}
+
+// OpenContext allows a foreground command to abandon a queued write before
+// acquiring the lock. Once acquired, the caller owns the short transaction.
+func OpenContext(ctx context.Context, root string) (*Registry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
-	registry := &Registry{Agents: map[string]*Agent{}, Sessions: map[string]string{}, Tasks: map[string]*Task{}, path: filepath.Join(root, "registry.json"), lock: flock.New(filepath.Join(root, "registry.lock"))}
-	if err := registry.lock.Lock(); err != nil {
-		return nil, err
-	}
-	raw, err := os.ReadFile(registry.path)
-	if os.IsNotExist(err) {
-		return registry, nil
-	}
-	if err == nil {
-		err = json.Unmarshal(raw, registry)
-	}
-	if err == nil && (registry.Agents == nil || registry.Sessions == nil) {
-		err = fmt.Errorf("invalid registry")
-	}
-	if registry.Tasks == nil {
-		registry.Tasks = map[string]*Task{}
-	}
-	for id, agent := range registry.Agents {
-		if agent == nil || id != agent.Block || id == "" || agent.Window == "" || agent.Session == "" || agent.Alias == "" {
-			err = fmt.Errorf("invalid agent record %q", id)
+	lock := flock.New(filepath.Join(root, "registry.lock"))
+	if ctx.Done() == nil {
+		if err := lock.Lock(); err != nil {
+			return nil, err
+		}
+	} else {
+		ok, err := lock.TryLockContext(ctx, 15*time.Millisecond)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("could not acquire registry lock")
 		}
 	}
-	if err != nil {
-		registry.Close()
+	if err := ctx.Err(); err != nil {
+		_ = lock.Unlock()
 		return nil, err
 	}
-	return registry, nil
+	reg, err := Snapshot(root)
+	if err != nil {
+		_ = lock.Unlock()
+		return nil, err
+	}
+	reg.lock = lock
+	return reg, nil
 }
-func (registry *Registry) Close()      { registry.lock.Unlock() }
-func (registry *Registry) Save() error { return Write(registry.path, registry) }
+
+func (registry *Registry) Close() {
+	if registry.lock != nil {
+		_ = registry.lock.Unlock()
+		registry.lock = nil
+	}
+}
+
+func (registry *Registry) Save() error {
+	if registry.lock == nil {
+		return fmt.Errorf("cannot save a detached registry")
+	}
+	if err := registry.validate(); err != nil {
+		return err
+	}
+	if err := Write(registry.path, registry); err != nil {
+		return err
+	}
+	registry.migrated = false
+	return nil
+}
+
+// Update runs a short local transaction. External probes belong outside fn.
+func Update(root string, fn func(*Registry) error) error {
+	reg, err := Open(root)
+	if err != nil {
+		return err
+	}
+	defer reg.Close()
+	if err := fn(reg); err != nil {
+		return err
+	}
+	return reg.Save()
+}
 
 // BindAgentSession persists a runtime-discovered native agent session ID (e.g. from CODEX_THREAD_ID)
 // onto the matching active Agent and its TaskPane. It returns (false, nil) when already bound or ignored.
@@ -361,45 +185,52 @@ func BindAgentSession(root, blockID, sessionID string) (bool, error) {
 	if root == "" || blockID == "" || sessionID == "" {
 		return false, nil
 	}
-	registry, err := Open(root)
+	snapshot, err := Snapshot(root)
 	if err != nil {
 		return false, err
 	}
-	defer registry.Close()
-
-	agent := registry.Agents[blockID]
-	if agent == nil || agent.Released {
+	eligible := func(a *Agent) bool { return a != nil && !a.Released && strings.EqualFold(a.Harness, "codex") }
+	if a := snapshot.Agents[blockID]; !eligible(a) || a.AgentSessionID == sessionID {
 		return false, nil
 	}
-	dirty := false
-	if agent.AgentSessionID != sessionID {
-		agent.AgentSessionID = sessionID
-		dirty = true
-	}
-	var task *Task
-	if agent.TaskID != "" {
-		task = registry.Tasks[agent.TaskID]
-	}
-	if task == nil {
-		task = registry.FindTaskByWindow(agent.Session, agent.Window)
-	}
-	if task != nil {
-		for i := range task.Panes {
-			if task.Panes[i].BlockID == blockID && task.Panes[i].AgentSessionID != sessionID {
-				task.Panes[i].AgentSessionID = sessionID
-				task.UpdatedAt = time.Now().UTC()
-				dirty = true
-			}
-		}
-	}
-	if !dirty {
-		return false, nil
-	}
-	if err := registry.Save(); err != nil {
+	reg, err := Open(root)
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	defer reg.Close()
+	a := reg.Agents[blockID]
+	if !eligible(a) || a.AgentSessionID == sessionID {
+		return false, nil
+	}
+	t := reg.Tasks[a.TaskKey()]
+	if t == nil && a.TaskID == "" {
+		t = reg.FindTaskByWindow(a.Session, a.Window)
+	}
+	if t == nil || t.Status != TaskStatusActive || !t.Owns(a) || t.WindowID != a.Window || t.SessionID != a.Session {
+		return false, nil
+	}
+	for i, p := range t.Panes {
+		if p.BlockID != blockID || p.Closed || p.PaneToken != a.PaneToken || !strings.EqualFold(p.Harness, "codex") {
+			continue
+		}
+		for _, other := range reg.Tasks {
+			for _, q := range other.Panes {
+				if q.BlockID != blockID && q.AgentSessionID == sessionID {
+					return false, nil
+				}
+			}
+		}
+		a.AgentSessionID = sessionID
+		t.Panes[i].AgentSessionID = sessionID
+		t.UpdatedAt = time.Now().UTC()
+		if err := reg.Save(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
+
 func Write(path string, value any) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".ade-*")
 	if err != nil {
@@ -418,4 +249,31 @@ func Write(path string, value any) error {
 		return closeErr
 	}
 	return os.Rename(file.Name(), path)
+}
+
+// LockOperation serializes a multi-step operation independently of registry
+// writes. An OS lock is released on process exit, including a failed launch.
+func LockOperation(root, name string) (func(), error) {
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return nil, err
+	}
+	l := flock.New(filepath.Join(root, name+".lock"))
+	if err := l.Lock(); err != nil {
+		return nil, err
+	}
+	return func() { _ = l.Unlock() }, nil
+}
+
+// TryLockOperation never waits behind an in-flight terminal submission. The
+// caller may retry later, or report a busy target to a manual operator.
+func TryLockOperation(root, name string) (unlock func(), acquired bool, err error) {
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return nil, false, err
+	}
+	l := flock.New(filepath.Join(root, name+".lock"))
+	ok, err := l.TryLock()
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	return func() { _ = l.Unlock() }, true, nil
 }

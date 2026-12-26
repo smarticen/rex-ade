@@ -15,6 +15,7 @@ import (
 	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/rex"
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/terminal"
 )
 
 func mockLookPath(bins ...string) config.LookPathFunc {
@@ -232,8 +233,8 @@ func TestCollectLeadOnlyAndDynamicMember(t *testing.T) {
 		t.Fatalf("expected no workflow edges on blank tab without team.md, got %+v", snap.Workflow)
 	}
 	rendered := Render(snap, RenderOptions{Width: 26, Height: 24, Color: false})
-	if !strings.Contains(rendered, "MEMBERS (1)") || !strings.Contains(rendered, "(no team.md yet)") {
-		t.Fatalf("expected MEMBERS (1) and (no team.md yet), got:\n%s", rendered)
+	if !strings.Contains(rendered, "1 active") || !strings.Contains(rendered, "No team.md") || strings.Contains(rendered, "Workflow") {
+		t.Fatalf("expected one active member and no empty workflow, got:\n%s", rendered)
 	}
 
 	// Dynamically spawned custom member gets a synthesized edge from @lead.
@@ -296,7 +297,7 @@ func TestCollectBlankAndMalformedTeam(t *testing.T) {
 		t.Fatalf("unexpected blank snapshot: %+v", snap)
 	}
 	rendered := Render(snap, RenderOptions{Width: 28, Height: 20, Color: false})
-	if !strings.Contains(rendered, "(none)") || !strings.Contains(rendered, "(no team.md yet)") || !strings.Contains(rendered, "blank") {
+	if !strings.Contains(rendered, "No active panes") || !strings.Contains(rendered, "No team.md") || strings.Contains(rendered, "Workflow") {
 		t.Fatalf("unexpected blank render:\n%s", rendered)
 	}
 
@@ -317,6 +318,35 @@ func TestCollectBlankAndMalformedTeam(t *testing.T) {
 	})
 	if errSnap.TeamSource != "error" || errSnap.TeamError == "" || len(errSnap.Members) != 0 {
 		t.Fatalf("expected error snapshot with no fabricated default members, got %+v", errSnap)
+	}
+}
+
+func TestHeaderShowsProjectBeforeTaskAndPreservesNarrowTitle(t *testing.T) {
+	s := Snapshot{ProjectName: "Atlas", TaskSlug: "搜索修复", Repos: []RepoInfo{{Name: "Atlas", Branch: "main"}}}
+	r := RenderOptions{Width: 80, Height: 20, Color: true}
+	lines := r.header(s)
+	if len(lines) != 1 || !strings.Contains(terminal.StripANSI(lines[0]), "Atlas / 搜索修复") ||
+		!strings.Contains(lines[0], r.style(terminal.Bold+terminal.Text, s.TaskSlug)) || !strings.Contains(lines[0], "⎇ main") {
+		t.Fatalf("missing project, task or branch in %q", lines)
+	}
+	r.Width, r.Color = 20, false
+	s.TaskSlug = "Search suggestions"
+	lines = r.header(s)
+	if len(lines) != 2 || !strings.Contains(lines[0], "⎇ main") || lines[1] != "  Search suggestions" {
+		t.Fatalf("branch displaced the project or task in %q", lines)
+	}
+	s.ProjectName, s.TaskSlug = "commerce-platform", "Checkout v2"
+	lines = r.header(s)
+	if len(lines) != 2 || !strings.Contains(lines[0], "commerce") || lines[1] != "  Checkout v2" {
+		t.Fatalf("missing parent above the task in %q", lines)
+	}
+	r.Height = 12
+	for _, title := range []string{"Checkout v2", "Fix checkout retry", "搜索结果筛选优化"} {
+		s.TaskSlug = title
+		lines = r.header(s)
+		if len(lines) != 1 || !strings.Contains(lines[0], title) || terminal.Width(lines[0]) > r.Width {
+			t.Fatalf("short sidebar lost task %q in %q", title, lines)
+		}
 	}
 }
 
@@ -355,9 +385,9 @@ func TestRenderBoundsWithCJK(t *testing.T) {
 			t.Fatalf("width=%d height=%d produced %d lines:\n%s", w, h, len(lines), out)
 		}
 		for i, line := range lines {
-			dw := displayWidth(stripANSI(line))
+			dw := terminal.Width(line)
 			if dw > w {
-				t.Fatalf("width=%d line %d exceeds width (%d > %d): %q", w, i+1, dw, w, stripANSI(line))
+				t.Fatalf("width=%d line %d exceeds width (%d > %d): %q", w, i+1, dw, w, terminal.StripANSI(line))
 			}
 		}
 	}

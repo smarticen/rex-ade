@@ -2,15 +2,16 @@ package layout
 
 import (
 	"fmt"
-	"github.com/smarticen/rex-ade/internal/config"
-	"github.com/smarticen/rex-ade/internal/mailbox"
-	"github.com/smarticen/rex-ade/internal/rex"
-	"github.com/smarticen/rex-ade/internal/state"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/smarticen/rex-ade/internal/config"
+	"github.com/smarticen/rex-ade/internal/mailbox"
+	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
 )
 
 func writeTaskTeamDoc(t *testing.T, path, lead, boardLine string) {

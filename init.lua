@@ -16,6 +16,7 @@ local defaults = {
   -- individual entries (set an entry to false to remove that shortcut).
   keybindings = {
     manage = "ctrl+a>a",
+    switch = "ctrl+a>k",
     open_project = "ctrl+a>p",
     edit_team = "ctrl+a>e",
     status = "ctrl+a>s",

@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/smarticen/rex-ade/internal/session"
 	"github.com/smarticen/rex-ade/internal/state"
 	"github.com/smarticen/rex-ade/internal/team"
+	"github.com/smarticen/rex-ade/internal/terminal"
 	"github.com/smarticen/rex-ade/internal/tui"
 )
 
@@ -36,10 +39,11 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 	}
 
 	taskQuery := ""
+	expectedStatus := ""
 	if fs.NArg() > 0 {
 		taskQuery = fs.Arg(0)
 	}
-	if fs.NArg() > 1 {
+	if fs.NArg() > 1 || *last && taskQuery != "" || *here && *newTab {
 		fatal(fmt.Errorf("usage: rex-ade resume [task] [--here|--new-tab] [--last] [--all] [--fresh] [--all-panes] [--no-board] [--keep-shell] [--table]"))
 	}
 
@@ -54,6 +58,7 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 	}
 
 	if taskQuery == "" {
+		restore := tui.RestoreOptions{Fresh: *fresh, AllPanes: *allPanes, NoBoard: *noBoard, KeepShell: *keepShell}
 		tasks, _, err := sched.ReconcileTasks(session.DiscoverOptions{})
 		if err != nil {
 			fatal(err)
@@ -76,17 +81,22 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 				}
 				fatal(fmt.Errorf("no closed tasks for %s (run 'rex-ade resume --all' or 'rex-ade tasks --all')", filepath.Base(projectRoot)))
 			}
-			taskQuery = candidates[0].ID
+			taskQuery, expectedStatus = state.ExactTask(candidates[0].ID), state.TaskStatusClosed
 		} else if !tui.IsTerminal(os.Stdin) || !tui.IsTerminal(os.Stdout) {
 			candidates := filterResumableTasks(tasks, projectRoot, *all)
 			if len(candidates) == 0 {
 				fatal(fmt.Errorf("no closed tasks available to resume (run 'rex-ade tasks' to inspect all tasks)"))
 			}
 			if len(candidates) == 1 {
-				taskQuery = candidates[0].ID
+				taskQuery, expectedStatus = state.ExactTask(candidates[0].ID), state.TaskStatusClosed
 			} else {
-				fmt.Fprintln(os.Stderr, "Multiple closed tasks found. Pass a task name/ID or --last:")
-				printTaskTable(os.Stderr, candidates)
+				if c := tty(os.Stderr); c != nil {
+					c.tasks(candidates, tasks, restore)
+					c.notice(terminal.Key, "Resume", "rex-ade resume <task> or --last")
+				} else {
+					fmt.Fprintln(os.Stderr, "Multiple closed tasks found. Pass a task name/ID or --last:")
+					writeTaskTable(os.Stderr, candidates, restore)
+				}
 				os.Exit(1)
 			}
 		} else {
@@ -98,18 +108,19 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 				initialScope = tui.ScopeAll
 			}
 			pickRes, pickErr := tui.RunTaskPicker(tui.PickerOptions{
+				Restore:      restore,
 				Tasks:        tasks,
 				Paths:        paths,
 				ProjectRoot:  projectRoot,
 				InitialScope: initialScope,
 				OnRename: func(taskID, newName string) (*state.Task, error) {
-					return sched.RenameTask(taskID, newName)
+					return sched.RenameTask(state.ExactTask(taskID), newName)
 				},
 				OnArchive: func(taskID string) (*state.Task, error) {
-					return sched.ArchiveTask(taskID)
+					return sched.ArchiveTask(state.ExactTask(taskID))
 				},
 				OnDelete: func(taskID string) error {
-					_, err := sched.DeleteTask(taskID, false)
+					_, err := sched.DeleteTask(state.ExactTask(taskID), false)
 					return err
 				},
 			})
@@ -119,10 +130,9 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 			if pickRes.Action == tui.ActionCancel {
 				return
 			}
-			if pickRes.Action == tui.ActionResumeFresh {
-				*fresh = true
-			}
-			taskQuery = pickRes.TaskID
+			*fresh = pickRes.Action == tui.ActionResumeFresh
+			taskQuery = state.ExactTask(pickRes.TaskID)
+			expectedStatus = pickRes.TaskStatus
 		}
 	}
 
@@ -131,28 +141,39 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 	}
 
 	res, err := sched.ResumeTask(layout.ResumeOptions{
-		TaskQuery:    taskQuery,
-		CurrentBlock: os.Getenv("REX_BLOCK"),
-		Here:         *here,
-		NewTab:       *newTab,
-		Fresh:        *fresh,
-		AllPanes:     *allPanes,
-		NoBoard:      *noBoard,
-		KeepShell:    *keepShell,
+		TaskQuery:      taskQuery,
+		ExpectedStatus: expectedStatus,
+		CurrentBlock:   os.Getenv("REX_BLOCK"),
+		Here:           *here,
+		NewTab:         *newTab,
+		Fresh:          *fresh,
+		AllPanes:       *allPanes,
+		NoBoard:        *noBoard,
+		KeepShell:      *keepShell,
 	})
 	if err != nil {
 		fatal(err)
 	}
 
+	if issue := sessionFocusError(res.SessionID, res.FocusErr); issue != nil {
+		warn(issue.Error())
+		if res.AlreadyActive {
+			return
+		}
+	}
+	if c := tty(os.Stdout); c != nil {
+		c.resumed(res)
+		return
+	}
 	if res.AlreadyActive {
-		fmt.Printf("Focused active task %s (%s) in window %s\n", res.Task.DisplayName(), res.Task.ID, res.WindowID)
+		fmt.Printf("Focused active task %s (%s) in window %s\n", terminal.Clean(res.Task.DisplayName()), terminal.Clean(res.Task.ID), terminal.Clean(res.WindowID))
 		return
 	}
 	mode := "new tab"
 	if res.InPlace {
 		mode = "in-place"
 	}
-	fmt.Printf("Resumed task %s (%s) [%s] window=%s\n", res.Task.DisplayName(), res.Task.ID, mode, res.WindowID)
+	fmt.Printf("Resumed task %s (%s) [%s] window=%s\n", terminal.Clean(res.Task.DisplayName()), terminal.Clean(res.Task.ID), mode, terminal.Clean(res.WindowID))
 	if res.BoardBlockID != "" {
 		fmt.Printf("  workflow  %s\n", res.BoardBlockID)
 	}
@@ -163,7 +184,7 @@ func cmdResume(sched *layout.Scheduler, paths config.Paths, args []string) {
 		} else if p.FallbackReason != "" {
 			status = "fresh (" + p.FallbackReason + ")"
 		}
-		fmt.Printf("  %-12s %-8s %s  %s\n", p.Alias, p.Harness, p.BlockID, status)
+		fmt.Printf("  %-12s %-8s %s  %s\n", terminal.Clean(p.Alias), terminal.Clean(p.Harness), terminal.Clean(p.BlockID), terminal.Clean(status))
 	}
 }
 
@@ -184,6 +205,11 @@ func cmdTaskList(sched *layout.Scheduler, args []string) {
 		}
 	}
 
+	switch strings.ToLower(strings.TrimSpace(*statusFilter)) {
+	case "", state.TaskStatusActive, state.TaskStatusClosed, state.TaskStatusArchived:
+	default:
+		fatal(fmt.Errorf("unknown task status %q", *statusFilter))
+	}
 	if !*asJSON && !*table {
 		scope, ok := managerScopeForTaskList(*statusFilter, *here, *all)
 		if ok && maybeOpenManager(sched, manageOptions{Tab: "tasks", Scope: scope}) {
@@ -209,12 +235,31 @@ func cmdTaskList(sched *layout.Scheduler, args []string) {
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(filtered)
+		if err := enc.Encode(filtered); err != nil {
+			fatal(err)
+		}
 		return
 	}
 
 	if !rexOK {
-		fmt.Fprintln(os.Stderr, "(note: Rex CLI unavailable; showing cached task states)")
+		if c := tty(os.Stderr); c != nil {
+			c.notice(terminal.Warn, "Rex offline", "Showing cached task states")
+		} else {
+			fmt.Fprintln(os.Stderr, "(note: Rex CLI unavailable; showing cached task states)")
+		}
+	}
+	if c := tty(os.Stdout); c != nil {
+		if len(filtered) > 0 {
+			c.tasks(filtered, tasks, tui.RestoreOptions{})
+		} else {
+			c.heading("Tasks", "")
+			if len(tasks) == 0 {
+				c.notice(terminal.Key, "No tasks", "rex-ade start")
+			} else {
+				c.notice(terminal.Key, "No matches", "rex-ade tasks --all")
+			}
+		}
+		return
 	}
 	if len(filtered) == 0 {
 		if *here && !*all && projectRoot != "" {
@@ -235,7 +280,7 @@ func cmdTaskList(sched *layout.Scheduler, args []string) {
 }
 
 func filterTaskList(tasks []*state.Task, projectRoot string, here, all bool, statusFilter string) []*state.Task {
-	var filtered []*state.Task
+	filtered := make([]*state.Task, 0, len(tasks))
 	wantStatus := strings.ToLower(strings.TrimSpace(statusFilter))
 	for _, t := range tasks {
 		if t == nil {
@@ -284,69 +329,70 @@ func cmdTaskShow(sched *layout.Scheduler, args []string) {
 	if fs.NArg() != 1 {
 		fatal(fmt.Errorf("usage: rex-ade task show <task> [--json]"))
 	}
-	if _, _, err := sched.ReconcileTasks(session.DiscoverOptions{}); err != nil {
-		fatal(err)
-	}
-	reg, err := state.Open(sched.Paths.StateDir)
+	task, online, err := sched.InspectTask(fs.Arg(0), session.DiscoverOptions{})
 	if err != nil {
 		fatal(err)
 	}
-	t, err := reg.FindTask(fs.Arg(0))
-	if err != nil {
-		reg.Close()
-		fatal(err)
-	}
-	cp := *t
-	if len(t.Panes) > 0 {
-		cp.Panes = make([]state.TaskPane, len(t.Panes))
-		copy(cp.Panes, t.Panes)
-	}
-	reg.Close()
-
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(cp)
+		if err := enc.Encode(task); err != nil {
+			fatal(err)
+		}
 		return
 	}
 
-	fmt.Printf("Task      : %s (%s)\n", cp.DisplayName(), cp.ID)
-	fmt.Printf("Status    : %s\n", cp.Status)
-	fmt.Printf("Project   : %s (%s)\n", filepath.Base(cp.Root), cp.Root)
-	if cp.WorkDir != "" && cp.WorkDir != cp.Root {
-		fmt.Printf("WorkDir   : %s\n", cp.WorkDir)
+	if !online && task.Status == state.TaskStatusActive {
+		warn("Rex unavailable, showing cached task state")
 	}
-	fmt.Printf("Rex       : session=%s window=%s\n", cp.SessionID, cp.WindowID)
-	projectKey := cp.Project
-	if projectKey == "" && cp.Root != "" {
-		projectKey = config.ProjectKey(cp.Root)
+	projectKey := task.Project
+	if projectKey == "" && task.Root != "" {
+		projectKey = config.ProjectKey(task.Root)
 	}
-	if resolved, rErr := team.Resolve(team.ResolveOptions{
+	resolved, rErr := team.Resolve(team.ResolveOptions{
 		Paths:        sched.Paths,
 		ProjectKey:   projectKey,
-		TaskID:       cp.ID,
-		TaskTeamFile: cp.TeamFile,
-	}); rErr == nil && resolved.Path != "" {
+		TaskID:       task.ID,
+		TaskTeamFile: task.TeamFile,
+	})
+	if c := tty(os.Stdout); c != nil {
+		c.taskInfo(task, online, resolved)
+		return
+	}
+	fmt.Printf("Task      : %s (%s)\n", terminal.Clean(task.DisplayName()), terminal.Clean(task.ID))
+	fmt.Printf("Status    : %s\n", task.Status)
+	fmt.Printf("Project   : %s (%s)\n", terminal.Clean(filepath.Base(task.Root)), terminal.Clean(task.Root))
+	if task.WorkDir != "" && task.WorkDir != task.Root {
+		fmt.Printf("WorkDir   : %s\n", terminal.Clean(task.WorkDir))
+	}
+	fmt.Printf("Rex       : session=%s window=%s\n", terminal.Clean(task.SessionID), terminal.Clean(task.WindowID))
+	if rErr == nil && resolved.Path != "" {
 		teamState := "blank"
 		if resolved.Exists {
 			teamState = string(resolved.Scope)
 		}
-		fmt.Printf("TeamFile  : %s [%s]\n", resolved.Path, teamState)
+		fmt.Printf("TeamFile  : %s [%s]\n", terminal.Clean(resolved.Path), teamState)
 		if resolved.SessionPath != "" && resolved.SessionPath != resolved.Path {
-			fmt.Printf("SessionTF : %s [not created]\n", resolved.SessionPath)
+			fmt.Printf("SessionTF : %s [not created]\n", terminal.Clean(resolved.SessionPath))
 		}
 	}
-	fmt.Printf("Layout    : board=%t (ratio=%d%%) keep_shell=%t\n", cp.Layout.ShowBoard, cp.Layout.BoardRatio, cp.Layout.KeepShell)
-	fmt.Printf("Updated   : %s\n", cp.UpdatedAt.Local().Format(time.RFC3339))
-	if !cp.ClosedAt.IsZero() {
-		fmt.Printf("Closed    : %s\n", cp.ClosedAt.Local().Format(time.RFC3339))
+	fmt.Printf("Layout    : board=%t (ratio=%d%%) keep_shell=%t\n", task.Layout.ShowBoard, task.Layout.BoardRatio, task.Layout.KeepShell)
+	fmt.Printf("Updated   : %s\n", task.UpdatedAt.Local().Format(time.RFC3339))
+	if !task.ClosedAt.IsZero() {
+		fmt.Printf("Closed    : %s\n", task.ClosedAt.Local().Format(time.RFC3339))
 	}
-	if cp.ResumeCount > 0 {
-		fmt.Printf("Resumed   : %d time(s), last %s\n", cp.ResumeCount, cp.ResumedAt.Local().Format(time.RFC3339))
+	if task.ResumeCount > 0 {
+		fmt.Printf("Resumed   : %d time(s), last %s\n", task.ResumeCount, task.ResumedAt.Local().Format(time.RFC3339))
 	}
 	fmt.Println("\nPanes:")
-	for _, p := range cp.Panes {
+	for _, p := range task.Panes {
 		stateLabel := "alive"
+		if task.Status != state.TaskStatusActive {
+			stateLabel = "saved"
+		}
+		if !online && task.Status == state.TaskStatusActive {
+			stateLabel = "cached"
+		}
 		if p.Closed {
 			stateLabel = "closed-earlier"
 		}
@@ -354,7 +400,7 @@ func cmdTaskShow(sched *layout.Scheduler, args []string) {
 		if sid == "" {
 			sid = "-"
 		}
-		fmt.Printf("  %-12s %-8s %-14s model=%-18s session=%s\n", p.Alias, p.Harness, stateLabel, p.Model, sid)
+		fmt.Printf("  %-12s %-8s %-14s model=%-18s session=%s\n", terminal.Clean(p.Alias), terminal.Clean(p.Harness), stateLabel, terminal.Clean(p.Model), terminal.Clean(sid))
 	}
 }
 
@@ -366,7 +412,11 @@ func cmdTaskRename(sched *layout.Scheduler, args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("Renamed task %s -> %s\n", t.ID, t.DisplayName())
+	if c := tty(os.Stdout); c != nil {
+		c.taskAction("Renamed", t)
+		return
+	}
+	fmt.Printf("Renamed task %s -> %s\n", terminal.Clean(t.ID), terminal.Clean(t.DisplayName()))
 }
 
 func cmdTaskArchive(sched *layout.Scheduler, args []string) {
@@ -377,7 +427,11 @@ func cmdTaskArchive(sched *layout.Scheduler, args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("Archived task %s (%s)\n", t.DisplayName(), t.ID)
+	if c := tty(os.Stdout); c != nil {
+		c.taskAction("Archived", t)
+		return
+	}
+	fmt.Printf("Archived task %s (%s)\n", terminal.Clean(t.DisplayName()), terminal.Clean(t.ID))
 }
 
 func cmdTaskDelete(sched *layout.Scheduler, args []string) {
@@ -391,7 +445,11 @@ func cmdTaskDelete(sched *layout.Scheduler, args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("Deleted task %s (%s)\n", t.DisplayName(), t.ID)
+	if c := tty(os.Stdout); c != nil {
+		c.taskAction("Deleted", t)
+		return
+	}
+	fmt.Printf("Deleted task %s (%s)\n", terminal.Clean(t.DisplayName()), terminal.Clean(t.ID))
 }
 
 func filterResumableTasks(tasks []*state.Task, projectRoot string, all bool) []*state.Task {
@@ -403,28 +461,52 @@ func filterResumableTasks(tasks []*state.Task, projectRoot string, all bool) []*
 		if !all && projectRoot != "" && t.Root != projectRoot {
 			continue
 		}
-		out = append(out, t)
+		if t.HasLead() {
+			out = append(out, t)
+		}
 	}
+	// A rename updates UpdatedAt. It must not make an older task the most
+	// recently closed one. Older snapshots may have no ClosedAt timestamp.
+	closed := func(t *state.Task) time.Time {
+		if t.ClosedAt.IsZero() {
+			return t.UpdatedAt
+		}
+		return t.ClosedAt
+	}
+	sort.SliceStable(out, func(i, j int) bool { return closed(out[i]).After(closed(out[j])) })
 	return out
 }
 
+func taskColumn(value string, width int) string {
+	return terminal.PadRight(terminal.Truncate(terminal.Clean(value), width), width)
+}
+
 func printTaskTable(w io.Writer, tasks []*state.Task) {
-	fmt.Fprintf(w, "%-18s %-9s %-14s %-7s %-8s %s\n", "TASK", "STATUS", "PROJECT", "PANES", "SESSIONS", "UPDATED")
+	writeTaskTable(w, tasks, tui.RestoreOptions{})
+}
+
+func writeTaskTable(w io.Writer, tasks []*state.Task, restore tui.RestoreOptions) {
+	row := func(task, status, project, panes, sessions, updated string) {
+		fmt.Fprintf(w, "%s %s %s %s %s %s\n", taskColumn(task, 18), taskColumn(status, 9), taskColumn(project, 14), taskColumn(panes, 7), taskColumn(sessions, 8), updated)
+	}
+	row("TASK", "STATUS", "PROJECT", "PANES", "SESSIONS", "UPDATED")
 	for _, t := range tasks {
-		linked, total := t.LinkedSessionCount()
-		label := t.DisplayName()
-		if len(label) > 18 {
-			label = label[:17] + "…"
+		panes := restore.Panes(t)
+		linked := 0
+		for _, pane := range panes {
+			if pane.AgentSessionID != "" {
+				linked++
+			}
 		}
-		proj := filepath.Base(t.Root)
-		if len(proj) > 14 {
-			proj = proj[:13] + "…"
+		sessions := fmt.Sprintf("%d/%d", linked, len(panes))
+		if restore.Fresh && t.Status != state.TaskStatusActive {
+			sessions = "fresh"
 		}
 		ts := "-"
 		if !t.UpdatedAt.IsZero() {
 			ts = t.UpdatedAt.Local().Format("01-02 15:04")
 		}
-		fmt.Fprintf(w, "%-18s %-9s %-14s %-7d %d/%-6d %s\n", label, t.Status, proj, t.ActivePaneCount(), linked, total, ts)
+		row(t.DisplayName(), t.Status, filepath.Base(t.Root), strconv.Itoa(len(panes)), sessions, ts)
 	}
 }
 
@@ -435,5 +517,5 @@ func shortID(id string) string {
 	if strings.Contains(id, string(filepath.Separator)) {
 		return filepath.Base(id)
 	}
-	return id[:8] + "…"
+	return terminal.Truncate(terminal.Clean(id), 9)
 }

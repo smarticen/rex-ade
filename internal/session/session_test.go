@@ -102,7 +102,7 @@ func TestDiscoverCodexViaSQLiteIndex(t *testing.T) {
 			idA, fileA, createdAt,
 			idB, fileB, createdAt,
 		)
-		if out, err := exec.Command("sqlite3", dbPath, sql).CombinedOutput(); err != nil {
+		if out, err := exec.Command("sqlite3", "-batch", "-init", os.DevNull, dbPath, sql).CombinedOutput(); err != nil {
 			t.Fatalf("sqlite3 setup failed: %v %s", err, out)
 		}
 		realOpts := DiscoverOptions{CodexHome: codexHome}

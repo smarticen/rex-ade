@@ -2,7 +2,6 @@ package layout
 
 import (
 	"errors"
-	"github.com/smarticen/rex-ade/internal/state"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
 	"github.com/smarticen/rex-ade/internal/team"
 )
 
@@ -116,7 +116,7 @@ func TestColdStartMultiRepoAndSlotRecycling(t *testing.T) {
 
 	// Fill all 3 sidebar worker slots
 	var spawned []rex.Block
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		res, err := sched.SpawnMember(openRes.Project, SpawnOptions{
 			SessionID: openRes.Session.ID,
 			WindowID:  taskRes.Window.ID,

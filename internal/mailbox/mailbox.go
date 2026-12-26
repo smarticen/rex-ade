@@ -4,12 +4,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"github.com/smarticen/rex-ade/internal/config"
-	"github.com/smarticen/rex-ade/internal/rex"
-	"github.com/smarticen/rex-ade/internal/state"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/smarticen/rex-ade/internal/config"
+	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
 )
 
 type Message = state.Message
@@ -19,10 +20,20 @@ type DeliveryResult struct {
 	Steered   bool
 	Reason    string
 }
+
+// Transport is the small subset of Rex needed by the mailbox.
+type Transport interface {
+	ListBlocks(sessionID, windowID string) ([]rex.Block, error)
+	GetBlock(blockID string) (rex.Block, error)
+	SendText(blockID, text string, submit bool) error
+}
+
 type Manager struct {
-	Client   rex.Client
-	Paths    config.Paths
-	Registry *config.HarnessRegistry
+	Client       Transport
+	Wait         time.Duration // Budget shared by all recipients of a send. Zero means try once.
+	pollInterval time.Duration
+	Paths        config.Paths
+	Registry     *config.HarnessRegistry
 }
 
 func (manager *Manager) canSteer(target *state.Agent, msg Message) bool {
@@ -47,11 +58,10 @@ func (manager *Manager) canSteer(target *state.Agent, msg Message) bool {
 }
 
 func (manager *Manager) ResolveAlias(session, window, alias string) (rex.Block, error) {
-	registry, err := state.Open(manager.Paths.StateDir)
+	registry, err := state.Snapshot(manager.Paths.StateDir)
 	if err != nil {
 		return rex.Block{}, err
 	}
-	defer registry.Close()
 	if session == "" || window == "" {
 		return rex.Block{}, fmt.Errorf("session and task window required")
 	}
@@ -78,41 +88,48 @@ func (manager *Manager) ResolveAlias(session, window, alias string) (rex.Block, 
 func result(msg Message, steered bool) DeliveryResult {
 	return DeliveryResult{Message: msg, Delivered: msg.Status == "submitted", Steered: steered, Reason: msg.Status}
 }
-func (manager *Manager) Send(msg Message) (DeliveryResult, error) {
+
+// Old registries may predate task IDs. When both bindings exist, a matching
+// pane ID alone does not grant access to a different task's messages.
+func belongsToTask(msg Message, agent *state.Agent) bool {
+	key := agent.TaskKey()
+	return msg.TaskID == "" || key == "" || msg.TaskID == key
+}
+
+func checkTask(msg Message, agent *state.Agent) error {
+	if !belongsToTask(msg, agent) {
+		return fmt.Errorf("message %s belongs to a different task", msg.ID)
+	}
+	return nil
+}
+
+func (manager *Manager) enqueue(msg Message) (Message, bool, error) {
 	if strings.TrimSpace(msg.Body) == "" || strings.IndexFunc(msg.Body, unicode.IsControl) >= 0 {
-		return DeliveryResult{}, fmt.Errorf("message must be a single printable line")
+		return Message{}, false, fmt.Errorf("message must be a single printable line")
 	}
 	mode := strings.ToLower(strings.TrimSpace(msg.Mode))
 	if mode != "" && mode != "auto" && mode != "steer" && mode != "queue" {
-		return DeliveryResult{}, fmt.Errorf("invalid delivery mode %q (expected auto, steer, or queue)", msg.Mode)
+		return Message{}, false, fmt.Errorf("invalid delivery mode %q (expected auto, steer, or queue)", msg.Mode)
 	}
 	msg.Mode = mode
 	registry, err := state.Open(manager.Paths.StateDir)
 	if err != nil {
-		return DeliveryResult{}, err
+		return Message{}, false, err
 	}
-	locked := true
-	defer func() {
-		if locked {
-			registry.Close()
-		}
-	}()
+	defer registry.Close()
 	target := registry.Agents[msg.ToBlock]
 	if target == nil || target.Released {
-		return DeliveryResult{}, fmt.Errorf("unmanaged recipient")
+		return Message{}, false, fmt.Errorf("unmanaged recipient")
+	}
+	if msg.InReplyTo != "" && !belongsToTask(msg, target) {
+		return Message{}, false, fmt.Errorf("invalid reply route")
 	}
 	msg.ToAlias = target.Alias
-	if msg.TaskID == "" {
-		if target.TaskID != "" {
-			msg.TaskID = target.TaskID
-		} else {
-			msg.TaskID = target.Task
-		}
-	}
-	if sender := registry.Agents[msg.FromBlock]; sender != nil && !sender.Released && sender.Window == target.Window && sender.Session == target.Session {
+	msg.TaskID = target.TaskKey()
+	if sender := registry.Agents[msg.FromBlock]; sender.SameRoom(target) {
 		msg.FromAlias = sender.Alias
 	} else if sender != nil || msg.Group != "" || msg.ExpectReply || msg.InReplyTo != "" {
-		return DeliveryResult{}, fmt.Errorf("reply requires a managed sender in this task")
+		return Message{}, false, fmt.Errorf("reply requires a managed sender in this task")
 	} else {
 		msg.FromAlias = "user"
 		msg.FromBlock = ""
@@ -122,133 +139,38 @@ func (manager *Manager) Send(msg Message) (DeliveryResult, error) {
 	} else if len(msg.ID) > 128 || strings.IndexFunc(msg.ID, func(char rune) bool {
 		return !unicode.IsLetter(char) && !unicode.IsDigit(char) && !strings.ContainsRune("_.-", char)
 	}) >= 0 {
-		return DeliveryResult{}, fmt.Errorf("invalid message ID")
+		return Message{}, false, fmt.Errorf("invalid message ID")
 	}
 	for _, old := range registry.Messages {
 		if old.ID == msg.ID {
-			if msg.ToBlock != old.ToBlock || msg.FromBlock != old.FromBlock || msg.Body != old.Body || msg.InReplyTo != old.InReplyTo || msg.ExpectReply != old.ExpectReply {
-				return DeliveryResult{}, fmt.Errorf("message ID conflict")
+			if !belongsToTask(old, target) || msg.ToBlock != old.ToBlock || msg.FromBlock != old.FromBlock || msg.Body != old.Body || msg.InReplyTo != old.InReplyTo || msg.ExpectReply != old.ExpectReply || msg.Mode != old.Mode || msg.Group != old.Group {
+				return Message{}, false, fmt.Errorf("message ID conflict")
 			}
-			return result(old, false), nil
+			return old, false, nil
 		}
 	}
 	msg.CreatedAt = time.Now().UTC()
 	msg.Status = "queued"
 	registry.Messages = append(registry.Messages, msg)
 	if err := registry.Save(); err != nil {
-		return DeliveryResult{}, err
+		return Message{}, false, err
 	}
-	_, steered, err := manager.dispatch(registry, target)
-	if next := registry.Pending(target.Block); err == nil && next != nil && next.Status == "queued" {
-		registry.Close()
-		locked = false
-		err = manager.schedule(target)
-		if err == nil {
-			if submitted, lookupErr := manager.LookupDelivered(msg.ID); lookupErr == nil {
-				return result(submitted, false), nil
-			}
-		}
-	}
-	return result(registry.Messages[len(registry.Messages)-1], steered), err
+	return msg, true, nil
 }
-func (manager *Manager) Flush(blockID string) (int, error) { return manager.Event(blockID, "") }
-func (manager *Manager) Event(blockID string, event rex.ProgramStatus) (int, error) {
-	registry, err := state.Open(manager.Paths.StateDir)
-	if err != nil {
-		return 0, err
+
+func (manager *Manager) Send(msg Message) (DeliveryResult, error) {
+	saved, fresh, err := manager.enqueue(msg)
+	if err != nil || !fresh {
+		return result(saved, false), err
 	}
-	defer registry.Close()
-	target := registry.Agents[blockID]
-	if target == nil || target.Released {
-		return 0, nil
-	}
-	if event == rex.StatusBlocked {
-		if target.Awaiting {
-			target.Awaiting = false
-			return 0, registry.Save()
-		}
-		return 0, nil
-	}
-	if event == rex.StatusWorking {
-		dirty := false
-		if target.Awaiting {
-			target.Awaiting = false
-			dirty = true
-		}
-		pending := registry.Pending(blockID)
-		if pending == nil || pending.Status != "queued" || !manager.canSteer(target, *pending) {
-			if dirty {
-				return 0, registry.Save()
-			}
-			return 0, nil
-		}
-		if dirty {
-			if err := registry.Save(); err != nil {
-				return 0, err
-			}
-		}
-		n, _, err := manager.dispatch(registry, target)
-		return n, err
-	}
-	n, _, err := manager.dispatch(registry, target)
-	return n, err
+	return manager.deliver(saved)
 }
-func (manager *Manager) dispatch(registry *state.Registry, target *state.Agent) (int, bool, error) {
-	msg := registry.Pending(target.Block)
-	if msg == nil || msg.Status != "queued" {
-		return 0, false, nil
-	}
-	block, err := manager.Client.GetBlock(target.Block)
-	if err != nil || !target.Matches(block) {
-		return 0, false, nil
-	}
-	steering := false
-	switch block.ProgramStatus {
-	case rex.StatusWorking:
-		if !manager.canSteer(target, *msg) {
-			return 0, false, nil
-		}
-		steering = true
-	case rex.StatusIdle, rex.StatusDone:
-		if target.Awaiting && target.SubmittedAt.IsZero() {
-			for index := len(registry.Messages) - 1; index >= 0; index-- {
-				previous := registry.Messages[index]
-				if previous.ToBlock == target.Block && previous.Status == "submitted" {
-					target.SubmittedAt = previous.CreatedAt
-					break
-				}
-			}
-		}
-		if target.Awaiting && (target.SubmittedAt.IsZero() || !block.StatusTime.After(target.SubmittedAt)) {
-			return 0, false, nil
-		}
-	default:
-		// Never inject into blocked approval prompts or unknown states.
-		return 0, false, nil
-	}
-	msg.Status = "uncertain"
-	if err := registry.Save(); err != nil {
-		return 0, false, err
-	}
-	if err := manager.Client.SendText(block.ID, FormatWireMessage(*msg), true); err != nil {
-		return 0, false, fmt.Errorf("message %s uncertain: %w", msg.ID, err)
-	}
-	msg.Status = "submitted"
-	// When steering mid-turn, the target is already working and may not emit another
-	// working transition before completing, so do not gate subsequent steers on Awaiting.
-	target.Awaiting = !steering
-	target.SubmittedAt = time.Now().UTC()
-	if err := registry.Save(); err != nil {
-		return 0, steering, fmt.Errorf("message %s uncertain: %w", msg.ID, err)
-	}
-	return 1, steering, nil
-}
+
 func (manager *Manager) LookupDelivered(id string) (Message, error) {
-	registry, err := state.Open(manager.Paths.StateDir)
+	registry, err := state.Snapshot(manager.Paths.StateDir)
 	if err != nil {
 		return Message{}, err
 	}
-	defer registry.Close()
 	for _, msg := range registry.Messages {
 		if msg.ID == id && msg.Status == "submitted" {
 			return msg, nil
@@ -272,6 +194,7 @@ func (m *Manager) ReplyWithMode(origMsgID, fromBlock, fromAlias, body, mode stri
 		return DeliveryResult{}, fmt.Errorf("invalid reply route")
 	}
 	reply := Message{
+		TaskID:    orig.TaskID,
 		FromBlock: fromBlock,
 		FromAlias: fromAlias,
 		ToBlock:   orig.FromBlock,
