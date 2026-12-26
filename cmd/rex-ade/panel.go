@@ -9,13 +9,13 @@ import (
 	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/layout"
 	"github.com/smarticen/rex-ade/internal/rex"
-	"github.com/smarticen/rex-ade/internal/session"
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/terminal"
 	"github.com/smarticen/rex-ade/internal/tui"
 )
 
 const (
-	managerPaneLabel = "ade-manager"
+	managerPaneLabel = "ADE · Task Explorer"
 	managerBoundsX   = 0.08
 	managerBoundsY   = 0.06
 	managerBoundsW   = 0.84
@@ -29,17 +29,23 @@ type manageOptions struct {
 	Root      string
 	Tab       string
 	Scope     string
+	Reveal    string
+	StateDir  string
+	ConfigDir string
+	Quiet     bool
+	RootSet   bool // --root was explicitly supplied
 }
 
 func cmdManage(client rex.Client, sched *layout.Scheduler, paths config.Paths, args []string) {
 	fs := flag.NewFlagSet("manage", flag.ExitOnError)
 	sessionFlag := fs.String("session", "", "Rex session ID")
 	windowFlag := fs.String("window", "", "Rex window/tab ID")
-	blockFlag := fs.String("block", "", "Rex block ID that triggered the manager")
-	inside := fs.Bool("inside", false, "run the manager TUI in this terminal")
-	tabFlag := fs.String("tab", "tasks", "initial tab: tasks|projects")
+	blockFlag := fs.String("block", "", "source Rex pane")
+	inside := fs.Bool("inside", false, "open Task Explorer in this terminal")
+	tabFlag := fs.String("tab", "", "initial row focus: tasks|projects")
 	scopeFlag := fs.String("scope", "", "initial task scope: all|active|closed|here")
-	rootFlag := fs.String("root", "", "project root used for the This Dir scope")
+	rootFlag := fs.String("root", "", "project root used for the Here scope")
+	reveal := fs.String("reveal", "", "select task:ID or project:KEY in the tree")
 	parseFlags(fs, args)
 
 	opts := manageOptions{
@@ -47,8 +53,18 @@ func cmdManage(client rex.Client, sched *layout.Scheduler, paths config.Paths, a
 		WindowID:  *windowFlag,
 		BlockID:   *blockFlag,
 		Root:      *rootFlag,
+		RootSet:   *rootFlag != "",
 		Tab:       *tabFlag,
 		Scope:     *scopeFlag,
+		Reveal:    *reveal,
+		StateDir:  paths.StateDir,
+		ConfigDir: paths.ConfigDir,
+	}
+	if fs.NArg() > 0 {
+		fatal(fmt.Errorf("unexpected manager argument %q", fs.Arg(0)))
+	}
+	if err := opts.validate(); err != nil {
+		fatal(err)
 	}
 	if *inside {
 		if err := runManagerTUI(sched, paths, opts); err != nil {
@@ -59,21 +75,11 @@ func cmdManage(client rex.Client, sched *layout.Scheduler, paths config.Paths, a
 	if opts.BlockID == "" {
 		opts.BlockID = os.Getenv("REX_BLOCK")
 	}
-	if opts.BlockID != "" {
-		if block, err := client.GetBlock(opts.BlockID); err == nil {
-			if opts.SessionID == "" {
-				opts.SessionID = block.SessionID
-			}
-			if opts.WindowID == "" {
-				opts.WindowID = block.WindowID
-			}
-			if opts.Root == "" {
-				if cwd, cwdErr := client.BlockCwd(opts.BlockID); cwdErr == nil && cwd != "" {
-					opts.Root = cwd
-				}
-			}
-		}
+	o, err := resolveOrigin(client, paths, opts.BlockID, opts.SessionID, opts.WindowID, opts.Root)
+	if err != nil {
+		fatal(err)
 	}
+	opts.SessionID, opts.WindowID, opts.Root = o.SessionID, o.WindowID, o.Root
 	if opts.SessionID == "" {
 		if err := runManagerTUI(sched, paths, opts); err != nil {
 			fatal(err)
@@ -81,7 +87,12 @@ func cmdManage(client rex.Client, sched *layout.Scheduler, paths config.Paths, a
 		return
 	}
 	if err := openManagerLayer(client, opts); err != nil {
-		fatal(err)
+		if !tui.IsTerminal(os.Stdin) || !tui.IsTerminal(os.Stdout) {
+			fatal(err)
+		}
+		if err := runManagerTUI(sched, paths, opts); err != nil {
+			fatal(err)
+		}
 	}
 }
 
@@ -103,27 +114,50 @@ func resolveManagerRoot(opts *manageOptions) {
 
 func openManagerLayer(client rex.Client, opts manageOptions) error {
 	resolveManagerRoot(&opts)
-	if layers, err := client.ListFloatingLayers(opts.SessionID, opts.WindowID); err == nil {
-		for _, layer := range layers {
-			for _, block := range layer.Blocks {
-				if block.Label != managerPaneLabel {
-					continue
-				}
-				if layer.Minimized {
-					if err := client.SetLayerState(opts.SessionID, layer.LayerID, "normal", true); err != nil {
-						return err
-					}
-				} else {
-					if err := client.RaiseLayer(opts.SessionID, layer.LayerID); err != nil {
-						return err
-					}
-					if err := client.FocusBlock(opts.SessionID, block.ID); err != nil {
-						return err
-					}
-				}
-				fmt.Printf("Focused manager pane %s\n", block.ID)
-				return nil
+	if opts.StateDir != "" {
+		unlock, err := state.LockOperation(opts.StateDir, "manager")
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	layers, err := client.ListFloatingLayers(opts.SessionID, opts.WindowID)
+	if err != nil {
+		return err
+	}
+	for _, layer := range layers {
+		if opts.WindowID == "" && layer.InactiveWindow {
+			continue
+		}
+		for _, block := range layer.Blocks {
+			if block.Label != managerPaneLabel && block.Label != "ade-manager" {
+				continue
 			}
+			if layer.Minimized {
+				if err := client.SetLayerState(opts.SessionID, layer.LayerID, "normal", true); err != nil {
+					return err
+				}
+			} else {
+				if err := client.RaiseLayer(opts.SessionID, layer.LayerID); err != nil {
+					return err
+				}
+				if err := client.FocusBlock(opts.SessionID, block.ID); err != nil {
+					return err
+				}
+			}
+			if opts.StateDir != "" && (opts.Tab != "" || opts.Scope != "" || opts.Reveal != "" || opts.RootSet) {
+				if err := opts.requestNavigation(block.ID); err != nil {
+					return err
+				}
+			}
+			if !opts.Quiet {
+				if c := tty(os.Stdout); c != nil {
+					c.notice(terminal.Good, "Focused", "Task Explorer")
+				} else {
+					fmt.Printf("Focused manager pane %s\n", block.ID)
+				}
+			}
+			return nil
 		}
 	}
 
@@ -141,11 +175,21 @@ func openManagerLayer(client rex.Client, opts manageOptions) error {
 	if opts.Scope != "" {
 		command = append(command, "--scope", opts.Scope)
 	}
+	if opts.Reveal != "" {
+		command = append(command, "--reveal", opts.Reveal)
+	}
 	env := map[string]string{}
-	for _, key := range []string{"REX_ADE_STATE_DIR", "REX_ADE_CONFIG_DIR"} {
+	terminal.ForwardTheme(env)
+	for _, key := range []string{"REX_ADE_STATE_DIR", "REX_ADE_CONFIG_DIR", "REX_CLIENT"} {
 		if value := os.Getenv(key); value != "" {
 			env[key] = value
 		}
+	}
+	if opts.ConfigDir != "" {
+		env["REX_ADE_CONFIG_DIR"] = opts.ConfigDir
+	}
+	if opts.StateDir != "" {
+		env["REX_ADE_STATE_DIR"] = opts.StateDir
 	}
 	layer, err := client.CreateLayer(rex.LayerRequest{
 		SessionID: opts.SessionID,
@@ -164,7 +208,13 @@ func openManagerLayer(client rex.Client, opts manageOptions) error {
 	if len(layer.BlockIDs) > 0 {
 		blockID = layer.BlockIDs[0]
 	}
-	fmt.Printf("Opened manager pane %s (%s)\n", blockID, layer.ID)
+	if !opts.Quiet {
+		if c := tty(os.Stdout); c != nil {
+			c.notice(terminal.Good, "Opened", "Task Explorer")
+		} else {
+			fmt.Printf("Opened manager pane %s (%s)\n", blockID, layer.ID)
+		}
+	}
 	return nil
 }
 
@@ -186,120 +236,47 @@ func openManagerFromContext(sched *layout.Scheduler, opts manageOptions) bool {
 	if opts.BlockID == "" {
 		return false
 	}
-	block, err := sched.Client.GetBlock(opts.BlockID)
-	if err != nil || block.SessionID == "" {
+	o, err := resolveOrigin(sched.Client, sched.Paths, opts.BlockID, opts.SessionID, opts.WindowID, opts.Root)
+	if err != nil || o.SessionID == "" {
 		return false
 	}
-	opts.SessionID = block.SessionID
-	opts.WindowID = block.WindowID
-	if opts.Root == "" {
-		if cwd, cwdErr := sched.Client.BlockCwd(opts.BlockID); cwdErr == nil && cwd != "" {
-			opts.Root = cwd
-		}
-	}
+	opts.SessionID, opts.WindowID, opts.Root = o.SessionID, o.WindowID, o.Root
+	opts.StateDir, opts.ConfigDir = sched.Paths.StateDir, sched.Paths.ConfigDir
 	if err := openManagerLayer(sched.Client, opts); err != nil {
-		fmt.Fprintf(os.Stderr, "rex-ade: floating manager unavailable: %v\n", err)
+		if c := tty(os.Stderr); c != nil {
+			c.notice(terminal.Warn, "Task Explorer unavailable", err.Error())
+		} else {
+			fmt.Fprintf(os.Stderr, "rex-ade: floating manager unavailable: %v\n", err)
+		}
 		return false
 	}
 	return true
 }
 
-func runManagerTUI(sched *layout.Scheduler, paths config.Paths, opts manageOptions) error {
-	resolveManagerRoot(&opts)
-	initialTab, initialScope := managerInitialSelection(opts)
-	status := ""
-	for {
-		tasks, _, err := sched.ReconcileTasks(session.DiscoverOptions{})
-		if err != nil {
-			return err
-		}
-		projects, err := paths.ListProjects()
-		if err != nil {
-			return err
-		}
-		result, err := tui.RunManager(tui.ManagerOptions{
-			Tasks:         tasks,
-			Projects:      projects,
-			Paths:         paths,
-			ProjectRoot:   opts.Root,
-			InitialTab:    initialTab,
-			InitialScope:  initialScope,
-			InitialStatus: status,
-			OnRename: func(taskID, newName string) (*state.Task, error) {
-				return sched.RenameTask(taskID, newName)
-			},
-			OnArchive: func(taskID string) (*state.Task, error) {
-				return sched.ArchiveTask(taskID)
-			},
-			OnDelete: func(taskID string) error {
-				_, err := sched.DeleteTask(taskID, false)
-				return err
-			},
-			OnForget: func(projectKey string) error {
-				return paths.RemoveProject(projectKey)
-			},
-		})
-		if err != nil {
-			return err
-		}
-		status = ""
-
-		switch result.Action {
-		case tui.ManagerResume, tui.ManagerResumeFresh:
-			if err := ensureRuntimeAssets(paths); err != nil {
-				status = "Resume failed: " + err.Error()
-				continue
-			}
-			res, err := sched.ResumeTask(layout.ResumeOptions{
-				TaskQuery:    result.TaskID,
-				CurrentBlock: os.Getenv("REX_BLOCK"),
-				NewTab:       true,
-				Fresh:        result.Action == tui.ManagerResumeFresh,
-			})
-			if err != nil {
-				status = "Resume failed: " + err.Error()
-				continue
-			}
-			if res.AlreadyActive {
-				fmt.Printf("Focused active task %s (%s)\n", res.Task.DisplayName(), res.Task.ID)
-			} else {
-				fmt.Printf("Resumed task %s (%s) window=%s\n", res.Task.DisplayName(), res.Task.ID, res.WindowID)
-			}
-			return nil
-		case tui.ManagerOpenProject:
-			root := result.ProjectRoot
-			if root == "" {
-				for _, rec := range projects {
-					if rec.Key == result.ProjectKey {
-						root = rec.Root
-						break
-					}
-				}
-			}
-			if root == "" {
-				status = fmt.Sprintf("Open failed: project %q not found", result.ProjectKey)
-				continue
-			}
-			opened, err := sched.OpenProject(root)
-			if err != nil {
-				status = "Open failed: " + err.Error()
-				continue
-			}
-			action := "Focused"
-			if opened.Created {
-				action = "Created"
-			}
-			fmt.Printf("%s project session %s (%s)\n", action, opened.Session.Label, opened.Session.ID)
-			return nil
-		default:
-			return nil
+func (opts manageOptions) validate() error {
+	if opts.Reveal != "" {
+		kind, id, _ := strings.Cut(opts.Reveal, ":")
+		if (kind != "task" && kind != "project") || strings.TrimSpace(id) == "" || opts.Tab != "" || opts.Scope != "" {
+			return fmt.Errorf("expected --reveal task:ID or project:KEY without --tab or --scope")
 		}
 	}
+	switch strings.ToLower(strings.TrimSpace(opts.Tab)) {
+	case "", "tasks", "projects":
+	default:
+		return fmt.Errorf("unknown manager tab %q", opts.Tab)
+	}
+	switch strings.ToLower(strings.TrimSpace(opts.Scope)) {
+	case "", "all", "active", "closed", "here", "dir":
+	default:
+		return fmt.Errorf("unknown manager scope %q", opts.Scope)
+	}
+	return nil
 }
-func managerInitialSelection(opts manageOptions) (tui.ManagerTab, tui.Scope) {
-	initialTab := tui.TabTasks
+
+func managerInitialSelection(opts manageOptions) (tui.TreeFocus, tui.Scope) {
+	initialFocus := tui.FocusTask
 	if strings.EqualFold(strings.TrimSpace(opts.Tab), "projects") {
-		initialTab = tui.TabProjects
+		initialFocus = tui.FocusProject
 	}
 	initialScope := tui.ScopeAll
 	switch strings.ToLower(strings.TrimSpace(opts.Scope)) {
@@ -310,5 +287,5 @@ func managerInitialSelection(opts manageOptions) (tui.ManagerTab, tui.Scope) {
 	case "active":
 		initialScope = tui.ScopeActive
 	}
-	return initialTab, initialScope
+	return initialFocus, initialScope
 }

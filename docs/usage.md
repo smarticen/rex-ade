@@ -1,111 +1,246 @@
 # 使用指南
 
-[返回中文首页](../README.zh-CN.md) · [English README](../README.md) · [协作架构](architecture.md)
+[首页](../README.zh-CN.md) · [架构](architecture.md) · [安全说明](../SECURITY.md)
 
-## 安装与检查
+## 安装和升级
 
-推荐使用一键安装脚本完成二进制、Skill、状态钩子、Rex 插件、`PATH` 和 `rex config reload` 的配置：
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/smarticen/rex-ade/main/install.sh | sh
-```
-
-也可在本地仓库中执行 `./install.sh`，或使用 `go install github.com/smarticen/rex-ade/cmd/rex-ade@latest` 后运行 `rex-ade setup`（二进制内嵌了运行时资源，`rex-ade start` 和 `rex-ade watch` 在资源缺失时也会自动补全）。
-
-支持常用脚本选项：`--prefix DIR`、`--version TAG`、`--from-source`、`--no-path`、`--no-rex-config`、`--dry-run`、`--uninstall`。若从源码使用 `make install-plugin` 安装，请保持 Make 的 `ADE_CONFIG_DIR` 与运行时的 `REX_ADE_CONFIG_DIR` 一致。
-
-在 Rex 终端运行 `rex version`、`rex-ade version` 和 `rex-ade doctor`。检测成功仅代表找到了可执行文件。模型、登录状态和 CLI 版本仍会影响启动。
-
-## 团队与权限
-
-`rex-ade` 不内置固定默认团队，但支持**项目级默认 + 会话/任务级覆盖**两层 `team.md`（均存放在 `~/.config/rex-ade/teams/`，不污染代码仓库）：
-
-- **项目级（默认）**：`~/.config/rex-ade/teams/<project>.md`（`$REX_ADE_PROJECT_TEAM_FILE`）。只要存在，为该项目打开的新任务标签页默认直接加载并复用，可直接 `rex-ade start @role` 预启动成员；尚未创建时则以空白群聊启动默认主控 `@lead`（优先 `codex`）。
-- **会话/任务级（按需覆盖）**：`~/.config/rex-ade/teams/<project>--<task>.md`（`$REX_ADE_TASK_TEAM_FILE`）。仅当用户明确要求为当前任务单独组建团队（或通过 `--team FILE` / `--scope session`）时创建。
-- **统一优先级**：读取、拉起成员、workflow 面板与 `rex-ade team ...` 修改均遵循「会话级存在则优先会话级，否则项目级；都不存在时默认操作项目级（除非显式指定 `--scope session`）」。
-
-可以直接告诉主控修改团队，也可以用以下命令查看、编辑、调整或回滚（默认按优先级解析，可用 `--scope project|session` 强制指定层级，或用 `--file <path>` 最高优先级覆盖）：
+从当前检出目录安装需要 Go 1.27.5。可先查看计划。
 
 ```sh
-rex-ade team path [--scope project|session]
-rex-ade team edit [--scope project|session]
-rex-ade team validate [--scope project|session]
-rex-ade team member set @reviewer --harness codex --model default --reasoning xhigh --readonly
-rex-ade team member set @qa --harness claude --model default --scope session
-rex-ade team member rm @reviewer
+./install.sh --dry-run
+./install.sh --from-source --no-path
+~/.local/bin/rex-ade doctor
 ```
 
-`team.md` 的 YAML frontmatter 常用字段：
+安装器默认使用 `~/.local/bin`。`--prefix DIR` 修改目标目录，`--no-path` 跳过 shell 配置，`--no-rex-config` 只安装文件，跳过 Rex 主配置和重新加载。
 
-- `layout.board`: 设为 `false` 可在已有 `team.md`（项目级或会话级）生效启动时关闭最左侧流程窗格（默认为 `true`）。
-- `layout.board_ratio`: 最左侧流程侧边栏宽度百分比，范围 `10..45`，默认 `16`（项目级或会话级 `team.md` 生效时均会应用）。
-- `workflow`: 标准化协作流向列表。支持箭头写法（`"lead -> api_dev: assign & scope"`、`"api_dev <-> reviewer: discuss & review"`，兼容 `→`/`↔` 与 `|` 分隔说明）和结构化写法（`from`、`to`、`label`/`via`/`note`、`bidirectional`/`mode`）。`rex-ade team validate` 会检查端点是否存在、禁止自环与对 `all` 使用双向箭头。
-
-`model` 可填账号可用的模型名，或填 `default` 使用各 CLI 自身的默认模型。需要自定义启动参数时，参考 [harnesses.toml](../templates/harnesses.toml)。
-
-| 权限 | 启动行为 |
+| 方式 | 命令 |
 | --- | --- |
-| `full` | 请求 CLI 支持的最高权限。Codex 禁用沙箱和审批。OpenCode 的 `--auto` 仍尊重显式拒绝。 |
-| `native` | 不额外传递权限参数，使用 Agent 自身设置。 |
-| `readonly` | 请求只读模式。未配置对应参数的 CLI 无法保证只读。 |
-| `auto` | 按各 CLI 的自动审批参数启动。 |
-| `collaborate` | 标准 Codex 命令专用，允许工作区写入和联网，关闭逐次审批。 |
+| 仅构建 | `make build` |
+| 安装二进制 | `make install` |
+| 通过 Go 安装已发布版本 | `go install github.com/smarticen/rex-ade/cmd/rex-ade@latest` |
+| 从当前二进制部署插件和 Skill | `rex-ade setup` |
+| 部署到其他 Rex 配置目录 | `rex-ade setup --rex-config-dir DIR` |
+| 保留 Rex 主配置和当前服务状态 | `rex-ade setup --no-rex-config` |
+| 在缺少引擎配置时生成模板 | `rex-ade doctor --write-harnesses` |
 
-权限在进程启动时确定。修改配置后，已打开的成员不会自动切换权限。Codex、Claude Code 和 Pi 内置启动提示词适配。其他 CLI 可能需要自定义上下文参数。Windows 已做交叉编译检查，安装脚本使用 POSIX shell。
+`setup` 更新内嵌的 `SKILL.md` 和 Lua 文件。普通启动只补齐缺少的 Skill。自定义 Rex 配置目录不会触发当前服务重载。默认目录下重载未成功时可在 Rex 启动后运行 `rex config reload`。
 
-## 日常使用
+旧版的状态脚本不再打包、加载或安装。升级保留旧文件，若曾手工引用旧脚本，请移除该自定义引用。正常启动无需修改 Git、代理 CLI 或 shell 的事件处理程序。
 
-新标签页中运行 `rex-ade start`：若项目级 `team.md` 已存在，会自动加载其中的主控与流程（并支持直接 `rex-ade start @role` 预启动成员）；若尚不存在，则以空白群聊启动默认主控 `@lead`。两种情况都会先将主控拆到原终端左侧，再在主控左侧打开窄宽度 `workflow` 侧边栏（默认 `16%`，运行 `rex-ade board`），并自动关闭原启动终端让主控占据主工作区。后续拉起的成员会在主控右侧展开，形成 `[ workflow | 主控（居中主区） | 成员列 ]`，并通过 `session.resize_pane` 维持侧边栏和主区比例。如需为当前任务显式指定自定义团队文件，可传 `rex-ade start --team /path/to/team.md @role`；`--board-ratio 18` 可调整左侧宽度，`--keep-shell` 可在最右侧保留原终端，`--no-board` 可跳过打开流程侧边栏。以下命令供 Agent 或排障使用。
+## 启动与布局
 
-| 命令 | 用途 |
-| --- | --- |
-| `rex-ade start [--name auth-fix] [@role]` | 启动任务标签页（默认复用项目级 `team.md`，不存在时以空白群聊启动） |
-| `rex-ade start --team FILE [@role]` | 为当前任务显式加载指定 `team.md` 并可选预启动成员 |
-| `rex-ade manage [--tab tasks\|projects] [--scope all\|active\|closed\|here] [--root DIR]` | 在当前 Rex 窗口正中打开悬浮的项目/任务管理面板（`session.new_layer`）；Rex 外回退为当前终端内的同一 TUI；可点击切换 Tasks/Projects 标签、选中行、双击恢复或打开、点击底部按钮（Tasks 页 `r`/`a`/`d` 重命名/归档/删除，Projects 页 `o`/Enter 打开、`f` 移除项目记录） |
-| `rex-ade resume [task] [--table]` | 交互式浮层任务选择器（已关闭任务；`--table` 使用行内选择器）或按名称恢复原布局与 Agent 会话（支持方向键、鼠标点击/双击/滚轮、`/` 搜索、右栏预览及 `r`/`a`/`d` 重命名/归档/删除；也支持 `--here`、`--new-tab`、`--last`、`--all`、`--fresh`、`--all-panes`、`--no-board`、`--keep-shell`） |
-| `rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json] [--table]` | 交互式 Rex 终端中打开悬浮管理器（默认全部任务）；`--json`/`--table` 或无法无损映射的过滤组合（如 `--status archived`、`--here --status active`）输出任务列表及关联会话数 |
-| `rex-ade task show <task>` | 查看任务布局快照、当前生效的 `team.md`（项目级/会话级）与绑定的 Agent Session ID |
-| `rex-ade task rename/archive/delete <task>` | 重命名、归档或删除任务记录 |
-| `rex-ade board [--team-file FILE] [--once] [--json]` | 打开或导出当前标签页的仓库、成员与生效 `team.md` 协作流程面板 |
-| `rex-ade setup` | 重新部署内嵌的 Skill、状态钩子与 Rex Lua 插件 |
-| `rex-ade status --json` | 查看注册成员与实时程序状态 |
-| `rex-ade spawn @role` | 按「会话级覆盖 > 项目级默认」动态解析 `team.md` 并邀请或复用成员 |
-| `rex-ade send @role "请核对接口" [--steer\|--queue]` | 发送单行私聊（默认在支持引擎的 `working` 状态直接 steer 纠偏，`blocked` 自动排队） |
-| `rex-ade say "接口已冻结" [--steer\|--queue]` | 向其他在线成员广播 |
-| `rex-ade chat` | 查看当前页群消息和自己的私聊 |
-| `rex-ade inbox` / `rex-ade history` | 查看本地待处理消息和交付记录 |
+在一个可用作启动终端的 Rex 窗格内执行下列任一命令。
 
-`layout.max_panes` 限制成员数，不计协调者和最左侧流程窗格。长驻模式交付后保留窗格，结束协作时在 Rex 中手动关闭。手动关闭标签页后可通过 `rex-ade tasks` 查看任务，并运行 `rex-ade resume [task]` 恢复关闭前的布局与历史聊天（支持 Claude Code `--session-id`/`--resume`、Codex 通过 `CODEX_THREAD_ID` 零开销自动绑定，并在未绑定时按需通过 `state_*.sqlite` 索引反查后执行 `codex resume`、Pi `--session`、OpenCode `-s`、Antigravity `--resume`；未产生对话记录时自动降级为新会话启动）。旧版 `delegate` 用于一次性任务。
+```sh
+rex-ade start --name search --keep-shell
+rex-ade start --name api --team ./team.md @coder @reviewer
+rex-ade start --board-ratio 20
+rex-ade start --no-board
+```
 
-## 快捷键与悬浮管理面板
+默认创建主控和左侧 `workflow`，按需在右侧拆分成员。侧栏默认占 16%，取值 10–45%。默认在新布局登记成功后关闭启动窗格。`--keep-shell` 把它保留在最右侧。已有活动团队的标签页应使用 `spawn` 加入成员。
 
-`rex-ade setup` 写出的 Rex 插件默认注册以下快捷键（修改 `~/.config/rex/init.lua` 中的 `require("plugins.rex-ade").setup({...})` 可覆盖或关闭）：
+也可以新建项目会话。在项目根或包含多个 Git 仓库的父目录运行 `rex-ade open .`。`rex-ade task new search` 在项目会话中新建仅含主控的任务标签页。`--dir DIR` 可指定项目，`--worktree` 为单仓库任务创建隔离目录。
 
-| 快捷键 | 动作 |
-| --- | --- |
-| `ctrl+a>a` | ADE: Manage Projects & Tasks（`rex-ade manage`，窗口正中悬浮面板） |
-| `ctrl+a>l` | ADE: Tasks（悬浮面板，任务页） |
-| `ctrl+a>r` | ADE: Resume Task（悬浮面板，已关闭任务） |
-| `ctrl+a>p` | ADE: Open Project（打开或聚焦当前项目 Session） |
-| `ctrl+a>e` | ADE: Edit Team（新标签页编辑 `team.md`） |
-| `ctrl+a>s` | ADE: Status（新标签页查看状态） |
-| `ctrl+a>w` | ADE: Team Workflow（新标签页查看协作流程） |
+任务名支持中文和空格。在同一项目会话中，`task new` 会检查是否已有同名活动任务。不同名称可能生成相似的目录名，任务 ID 始终独立。重命名后仍可按原 ID 操作，例如 `rex-ade task show id:search`。
+
+## Rex 命令面板
+
+在命令面板搜索 `ADE`，或松开 `Ctrl+A` 后按下表第二键。
+
+| 第二键 | 动作 | 用途 |
+| --- | --- | --- |
+| `A` | `ade_manage` | 在 Projects & Tasks 里选择项目或任务，再选择操作 |
+| `K` | `ade_switch` | 直接切换成员、聚焦任务、打开项目、恢复任务或为当前任务改名 |
+| `L` | `ade_tasks` | 打开或聚焦当前窗口的 Task Explorer |
+| `R` | `ade_resume` | 搜索并恢复可继续的已关闭任务 |
+| `P` | `ade_open` | 打开当前项目会话 |
+| `E` | `ade_team` | 在新标签页用 `$EDITOR` 编辑当前配置，默认 `vi` |
+| `S` | `ade_status` | 查看来源标签页的成员状态，选择成员聚焦，或在新标签页查看详情 |
+| `W` | `ade_board` | 在新标签页打开来源标签页的工作流 |
+
+**Projects & Tasks** 把当前目录放在前面，活动和已关闭的任务跟在各自项目下。选择项目后，`Open Project` 打开项目会话，`New Task…` 用 Rex 输入框命名并在项目会话中新建任务。普通终端里的新目录在打开项目或创建任务时才登记。新建任务与 `rex-ade task new` 一样，先启动主控。要接管当前标签页并显示工作流，请用 `rex-ade start`。
+
+选择任务后，可根据当前状态聚焦标签页或成员、恢复对话、使用新对话或重命名。`Show in Task Explorer` 定位到相同的项目或任务。查看归档和完整历史请用 `Ctrl+A L`。
+
+原生选择器和输入框由 [Rex 客户端](https://www.superlogical.com/rex/docs/customize/custom-ui)绘制。取消或超时不会执行动作。原生界面不可用时，项目与任务操作回退到项目树，成员状态在新标签页显示。多客户端共享服务时，其他已连接应用也可能看到提示。列表只传递路径摘要、显示名、成员、状态和选择 ID，消息正文、结果及对话标识留在终端侧。
+
+在 `~/.config/rex/init.lua` 修改已有的加载语句即可覆盖快捷键。
 
 ```lua
--- 只覆盖一个快捷键
-require("plugins.rex-ade").setup({ keybindings = { manage = "ctrl+b>a" } })
--- 只保留命令面板（不绑定快捷键）
-require("plugins.rex-ade").setup({ keybindings = false })
+require("plugins.rex-ade").setup({
+  bin = "rex-ade",
+  keybindings = { manage = "ctrl+b>a", switch = "ctrl+b>k", status = false },
+})
 ```
 
-管理面板通过 `session.new_layer` 在当前窗口创建 `kind: floating` 的终端块（bounds 居中 `0.08/0.06/0.84/0.88`，标签 `ade-manager`）；再次打开会复用并聚焦已有浮层。面板支持鼠标点击/双击/滚轮：Tasks 页提供 Closed / This Dir / All / Active 过滤、`/` 搜索、右栏预览，以及 Resume / Fresh / Rename / Archive / Delete / Quit 按钮；Projects 页列出已登记项目（名称、根目录、仓库数与任务数、生效 `team.md` 状态），可 Open 或 Forget（从 `projects.json` 移除）。从浮层恢复任务一律在新标签页中恢复，不会破坏浮层所在窗口的布局。
+`keybindings = false` 只保留命令面板。跨会话聚焦优先使用触发动作的客户端。命令行连接多个应用时可指定 `REX_CLIENT`。如果只连接了服务端，创建仍可能成功，CLI 会单独报告聚焦问题。
 
-## 工作目录与恢复
+### 项目树
 
-默认共享工作目录。并行修改时先约定文件归属。单仓库可以设置 `layout.default_worktree: true`，成员可以设置 `worktree: isolated`。Worktree 位于仓库下的 `.worktrees`，分支以 `ade/` 开头。独立分支需自行审查和合并。关闭窗格不会删除分支。
+`Ctrl+A L` 或 `rex-ade manage` 在每个窗口复用一个名为 `ADE · Task Explorer` 的浮层。`--inside` 在当前终端运行。项目和任务共用一棵树，`--tab projects` 和 `--tab tasks` 只指定初始选中的行。`--scope closed` 可以直接筛选已关闭任务。
 
-支持运行中 **Steer** 的引擎（默认 `codex`、`claude`、`pi`，可在 `harnesses.toml` 中通过 `steer = true|false` 配置）在目标处于 `working` 时会直接注入当前轮次以实现及时纠偏；目标处于 `blocked`（等待审批/输入）或不支持 steer 时会自动排队，并通过 Rex 事件等待投递（最长 90 秒）。也可使用 `--queue` 强制等待空闲后再发，或 `--steer` 强制运行中注入。状态不明或超时，消息保留在队列。确认目标空闲后可运行 `rex-ade flush --block BLOCK_ID`。若状态为 `uncertain`，先查看收件窗格，再用 `rex-ade resolve ID submitted` 或 `rex-ade resolve ID cancelled` 核对，避免重复发送。
+![项目和任务示例](assets/manager.png)
 
-## 卸载
+| 操作 | 键盘或鼠标 |
+| --- | --- |
+| 选择 | 单击、`↑` / `↓`、`j` / `k`。回车或双击执行默认动作 |
+| 折叠、展开 | 点击 `▾` / `▸` 或按 `Space` 切换当前项目，`z` 切换全部 |
+| 深入、返回 | `→` 进入首个任务或打开详情，`←` 逐级返回并可收起项目 |
+| 跳转 | `p` 选中父项目，已选中项目时跳到下一个。`t` 进入首个任务 |
+| 范围 | 点当前筛选或按 `s` 选择。`1` 已关闭、`2` 当前目录、`3` 全部、`4` 活动。`Tab` / `Shift+Tab` 循环 |
+| 查找 | `/` 搜项目、任务、成员、模型或 ID。回车应用，`Esc` 清除并恢复折叠状态 |
+| 预览 | 点击最近任务以定位，点击窗格或成员名查看详情 |
+| 滚动 | 滚轮、`PgUp` / `PgDn`、`Home` / `End` |
+| 当前行操作 | `?` 打开操作菜单。回车执行，`Esc` 返回 |
+| 任务 | 回车聚焦或恢复。`f` 用新对话恢复，`r` 重命名，`a` 归档，`d` 删除记录 |
+| 已登记项目 | 回车或 `o` 打开，`n` 新建任务，`f` 或 `x` 忘记登记。保留项目文件与历史任务 |
+| 删除或忘记 | `y` 确认，`Esc` / `n` 取消 |
+| 刷新、退出 | 每五秒自动刷新，`Ctrl+R` 立即刷新。`q` 退出或逐层按 `Esc` 返回 |
 
-可运行 `./install.sh --uninstall` 或 `curl -fsSL https://raw.githubusercontent.com/smarticen/rex-ade/main/install.sh | sh -s -- --uninstall`，自动移除二进制、Rex 插件目录及安装器写入的 `PATH` 行。随后移除自己在 `~/.config/rex/init.lua` 中保留的 `require("plugins.rex-ade").setup({})` 并重新加载 Rex。备份团队配置和本地消息后，再决定是否删除对应的配置与状态目录。
+未命名任务优先显示独立工作目录名，其次显示成员或主控工具名以及本地创建时间。旧记录缺少创建时间时使用活动时间。同一个项目内的已关闭任务按显示时间从新到旧排列。遇到同名且时间相同的任务，列表会补一段短 ID，可在项目树内搜索。显示名不会覆盖原记录。完整路径和 ID 在详情中。
+
+`linked` 显示已关联原生对话的窗格数和目标窗格总数。恢复前会重新核对，无法继续的对话会新开。项目树在新标签页恢复任务，行内选择器按命令参数恢复。
+
+宽屏的预览在右侧，窄屏移到下方，空间不足时用 `→` 查看。项目树和工作流在打开时向 Rex 查询一次明暗模式，沿用终端前景色与背景色。无法取得模式时参考 `COLORFGBG`，默认采用深色主题的辅助色。可用 `REX_ADE_THEME=light` 或 `REX_ADE_THEME=dark` 指定辅助色，`NO_COLOR=1` 关闭终端着色。管道与 JSON 输出保留原有格式。
+
+### 工作流侧栏
+
+![Rex 工作流的成员、消息和阻塞状态](assets/workflow.png)
+
+侧栏顶部显示项目和任务。宽屏并排展示成员和消息，阻塞和待发状态在成员行显示。点击成员即可聚焦，也可按 `j` / `k` 或方向键选择，再按回车。`Tab` / `Shift+Tab` 在分区间移动，滚轮或翻页键滚动。`m` 打开项目树，`?` 查看操作，`r` 刷新，`q` / `Esc` 退出。配置和状态文件变化会合并刷新，默认每三秒核对一次 Rex。
+
+```sh
+rex-ade board --once --no-color
+rex-ade board --once --json
+rex-ade board --interval 5s
+rex-ade status --block "$REX_BLOCK" --json
+```
+
+`board --json` 连续输出快照，单次读取要带 `--once`。`NO_COLOR=1` 关闭界面着色。
+
+## 团队文件
+
+`rex-ade team path` 打印当前文件。显式 `--file FILE` 优先，其次是指定的 `--scope project` 或 `--scope session`。默认先找已存在的任务文件，再选项目文件。都不存在时目标为项目文件。`start --team FILE` 把该文件绑定到任务。
+
+```sh
+rex-ade team member set @coder --harness codex --model default --permission native --role "Implementation"
+rex-ade team member set @reviewer --harness codex --permission readonly --readonly --role "Review"
+rex-ade team validate
+rex-ade team history
+rex-ade team undo
+```
+
+`team member set` 保留未指定字段，`--readonly=false` 可以清除该字段。`team member rm @coder` 会同步移除相关流程边。`validate` 校验并记录原文快照。`undo` 恢复上一个不同版本。
+
+通过 `start` 打开的任务会复用同名常驻成员。已运行的成员无法通过再次 `spawn` 更换参数。若新指定的模型、权限、推理级别或仓库不一致，命令会提示冲突。
+
+手工编辑也可使用以下格式。
+
+```yaml
+---
+version: 1
+layout:
+  mode: sidebar
+  max_panes: 3
+  board: true
+  board_ratio: 16
+lead: lead
+members:
+  lead:
+    harness: codex
+    model: default
+    permission: native
+    lifecycle: teammate
+    role: Coordinator
+  coder:
+    harness: codex
+    model: default
+    permission: native
+    lifecycle: teammate
+    role: Implementation
+  reviewer:
+    harness: codex
+    model: default
+    permission: readonly
+    readonly: true
+    lifecycle: teammate
+    role: Review
+workflow:
+  - "user -> lead: requirements"
+  - "lead -> coder: implement"
+  - "coder <-> reviewer: review"
+  - "reviewer -> lead: findings"
+---
+```
+
+文件采用缩进式 YAML 前置配置子集。结束分隔线后可以写 Markdown 协作约定。`workflow` 仅用于展示流程，不会触发指令。`layout.max_panes` 限制成员列并发数，默认 3，范围 1–12，主控和侧栏不占名额。
+
+## 权限与工作目录
+
+- `permission: native` 沿用 CLI 行为。`auto` 和 `full` 使用所选引擎配置的参数。空参数会保留原生行为。手写团队文件省略权限时沿用旧版 `full` 默认值。
+- `permission: readonly` 要求配置了对应的只读或计划模式参数。内置 Codex、Claude 和 agy 提供此映射。未配置映射时校验失败。具体限制由 CLI 执行，可能限制消息写入。
+- `permission: collaborate` 仅用于标准 Codex 命令，启用工作区写入、网络访问和状态目录访问，关闭审批提示。
+- `readonly: true` 是审查职责声明。名为 `reviewer` 的成员沿用审查约定。支持启动上下文的引擎会收到相应提示。仅有角色声明无法限制系统访问。
+- 默认使用项目工作目录。主控和其他成员均可用 `repo: backend` 选择多仓库工作区下已识别的直接子仓库。`layout.default_worktree: true` 隔离单仓库任务，`worktree: isolated` 隔离成员。工作树位于 `.worktrees/`，分支以 `ade/` 开头。关闭、归档和删除记录均不会合并或清理 Git 分支。
+
+## 消息和排队
+
+在已登记的成员窗格中运行命令。正文使用单行可打印文本。
+
+```sh
+rex-ade spawn @coder
+rex-ade send @coder "请实现键盘导航并返回测试结果" --expect-reply
+rex-ade say "结果列表的字段已确定" --wait 0
+rex-ade chat
+rex-ade inbox
+```
+
+从受管成员窗格运行 `status`、`history` 和 `inbox` 默认只显示当前任务的成员、结果和待发消息。用 `--all` 查看全局记录。普通终端沿用全局视图。`status --block BLOCK_ID` 可定向查看指定窗格所在的标签页。`status --details` 在终端中展开原始 Rex 状态、任务阶段和窗格 ID。
+
+| 目标程序状态 | 默认行为 |
+| --- | --- |
+| `idle` / `done` | 在上一次提交已确认后发送 |
+| `working` | 默认 Codex、Claude 和 Pi 支持中途输入，其他引擎排队 |
+| `blocked` / 未知 | 保留队列，即使传入 `--steer` |
+
+`--queue` 等待空闲，`--steer` 允许在工作中输入。`--wait` 是前台重试预算，默认 90 秒。`--wait 0` 仍尝试一次。群发共享等待预算并逐人报告结果。`--id KEY` 可为 `send` 指定幂等键，重复同一请求返回原记录。
+
+- `submitted` 只说明输入已提交或消息已主动领取。用 `rex-ade reply ID "结果"` 回复。成员可用 `accept`、`progress`、`blocked`、`complete` 和 `fail` 记录工作阶段。
+- `queued` 等待重试。`rex-ade flush --block BLOCK_ID` 尝试该收件人的队首。`rex-ade watch 10m --interval 1s` 在前台重试已登记的待发队列。进程退出后停止。
+- `uncertain` 表示提交结果不明确。先核对目标窗格，再运行 `rex-ade resolve ID submitted` 或 `rex-ade resolve ID cancelled`。待发消息也可取消。不要盲目重发。
+- `receive` 主动领取当前收件人的一条排队消息，`listen` 最多等待两分钟。两者都会消费队首。仅查看队列用 `inbox`。
+
+## 任务恢复
+
+```sh
+rex-ade tasks --here --table
+rex-ade tasks --all --json
+rex-ade task show search
+rex-ade resume search --new-tab
+rex-ade resume --last --here --keep-shell
+rex-ade resume search --fresh --all-panes --no-board
+```
+
+`tasks` 在交互式 Rex 终端里优先打开项目树。`--table` 或 `--json` 列出数据。`--status active|closed|archived` 筛选状态。`resume` 默认打开已关闭任务，`--table` 使用行内选择器。`--last` 选当前项目最近关闭的任务，可配合 `--all` 跨项目查找。
+
+显式指定任务时，活动任务直接聚焦。已关闭任务在仅有一个可用启动窗格的标签页原地恢复，其他情况新建标签页。`--here` / `--new-tab` 可指定位置。默认恢复主控和关闭标签页前仍存活的成员，`--all-panes` 包含早前单独关闭的成员。子仓库与保存的工作目录不匹配、工作目录失效、受管工作树被软链接替换或切换到非预期分支时停止恢复，保留现有文件。
+
+Codex 优先使用运行时线程 ID，也可经只读 SQLite 索引和启动标记关联。Claude 和 Pi 检查会话文件。OpenCode 要求目录、创建时间和窗格归属均无歧义。agy 可用已记录的 ID。找不到可靠关联时，该窗格新开对话。`--fresh` 对所有恢复窗格跳过原生会话关联。任务聊天记录按任务 ID 保留。
+
+`task rename` 只更改显示名。`task archive` 归档非活动任务。`task delete` 删除登记，`--force` 可解除活动任务的管理，保留 Rex 窗格。`task close` 只接受完全受管理的项目任务标签页。用 `start` 创建的手动标签页请在 Rex 中关闭。
+
+## 数据位置和卸载
+
+| 位置 | 内容 |
+| --- | --- |
+| `~/.config/rex-ade/` | `harnesses.toml`、`projects.json`、`SKILL.md` |
+| `teams/<项目键>.md` | 项目团队，位于配置目录下 |
+| `teams/<项目键>--<任务>.md` | 任务覆盖，位于配置目录下 |
+| `teams/.snapshots/` | 版本历史。外部文件按绝对路径区分 |
+| `~/.local/state/rex-ade/` | `registry.json`、上下文、会话文件、锁和临时导航请求 |
+
+支持 `XDG_CONFIG_HOME`、`XDG_STATE_HOME` 和优先级更高的 `REX_ADE_CONFIG_DIR`、`REX_ADE_STATE_DIR`。`REX_BIN` 可指定 Rex 可执行文件。项目和任务标准路径沿用原历史键。旧版外部文件仅按文件名保存的快照仍留在原目录，因同名歧义不自动参与新路径的撤销。
+
+先运行 `./install.sh --uninstall --dry-run` 检查范围，再用 `./install.sh --uninstall` 卸载。自定义安装路径需带原 `--prefix`。团队和状态目录保留。检查 Rex 主配置中是否仍有手工添加的加载语句，按需移除并重新加载。

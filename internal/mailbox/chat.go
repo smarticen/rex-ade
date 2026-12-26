@@ -2,18 +2,21 @@ package mailbox
 
 import (
 	"fmt"
-	"github.com/fsnotify/fsnotify"
-	"github.com/smarticen/rex-ade/internal/state"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
+
+	"github.com/smarticen/rex-ade/internal/state"
 )
 
 func (manager *Manager) Room(id string) ([]string, []Message, error) {
-	registry, err := state.Open(manager.Paths.StateDir)
+	registry, err := state.Snapshot(manager.Paths.StateDir)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer registry.Close()
 	agent := registry.Agents[id]
 	if agent == nil || agent.Released {
 		return nil, nil, fmt.Errorf("managed pane required")
@@ -26,7 +29,7 @@ func (manager *Manager) Room(id string) ([]string, []Message, error) {
 	found := false
 	for _, block := range live {
 		peer := registry.Agents[block.ID]
-		if !peer.Matches(block) || peer.Session != agent.Session || peer.Window != agent.Window || peer.Task != agent.Task || peer.Project != agent.Project {
+		if !peer.Matches(block) || !peer.SameRoom(agent) {
 			continue
 		}
 		if block.ID == id {
@@ -40,22 +43,18 @@ func (manager *Manager) Room(id string) ([]string, []Message, error) {
 	}
 	var messages []Message
 	seen := map[string]bool{}
-	agentTaskID := agent.TaskID
-	if agentTaskID == "" {
-		agentTaskID = agent.Task
-	}
+	agentTaskID := agent.TaskKey()
 	for _, message := range registry.Messages {
+		if !belongsToTask(message, agent) {
+			continue
+		}
 		sender := registry.Agents[message.FromBlock]
 		msgTaskID := message.TaskID
-		if msgTaskID == "" && sender != nil {
-			if sender.TaskID != "" {
-				msgTaskID = sender.TaskID
-			} else {
-				msgTaskID = sender.Task
-			}
+		if msgTaskID == "" {
+			msgTaskID = sender.TaskKey()
 		}
 		sameTask := agentTaskID != "" && msgTaskID != "" && msgTaskID == agentTaskID
-		sameWindow := sender != nil && sender.Session == agent.Session && sender.Window == agent.Window && sender.Project == agent.Project && sender.Task == agent.Task
+		sameWindow := sender != nil && sender.Session == agent.Session && sender.Window == agent.Window && sender.Project == agent.Project && sender.TaskKey() == agentTaskID
 		if message.Group != "" && (sameTask || sameWindow) {
 			if !seen[message.Group] {
 				seen[message.Group] = true
@@ -68,30 +67,60 @@ func (manager *Manager) Room(id string) ([]string, []Message, error) {
 	}
 	return recipients, messages, nil
 }
+
 func (manager *Manager) Say(id, body string) error {
 	return manager.SayWithMode(id, body, "")
 }
 
 func (manager *Manager) SayWithMode(id, body, mode string) error {
+	_, err := manager.Broadcast(id, body, mode)
+	return err
+}
+
+// Broadcast reports the committed state per peer, including queued messages
+// when the shared wait budget expires and partial successes on a failed send.
+func (manager *Manager) Broadcast(id, body, mode string) ([]Message, error) {
 	recipients, _, err := manager.Room(id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(recipients) == 0 {
-		return fmt.Errorf("no other teammates in this tab")
+		return nil, fmt.Errorf("no other teammates in this tab")
 	}
 	group := newMsgID()
 	var failures []string
+	// Queue every recipient first. An approval prompt in one pane must never
+	// postpone the first delivery attempt to the other teammates.
+	var pending []Message
 	for _, peer := range recipients {
-		if _, err := manager.Send(Message{FromBlock: id, ToBlock: peer, Body: body, Group: group, Mode: mode}); err != nil {
+		msg, fresh, err := manager.enqueue(Message{FromBlock: id, ToBlock: peer, Body: body, Group: group, Mode: mode})
+		if err != nil {
 			failures = append(failures, err.Error())
+		} else if fresh {
+			pending = append(pending, msg)
 		}
 	}
-	if len(failures) > 0 {
-		return fmt.Errorf("group delivery: %s", strings.Join(failures, ", "))
+	if _, err := manager.runQueue(pending); err != nil {
+		failures = append(failures, err.Error())
 	}
-	return nil
+	var results []Message
+	snap, err := state.Snapshot(manager.Paths.StateDir)
+	if err != nil {
+		failures = append(failures, err.Error())
+	} else {
+		for _, msg := range snap.Messages {
+			if msg.Group == group && msg.FromBlock == id {
+				results = append(results, msg)
+			}
+		}
+		sort.Slice(results, func(i, j int) bool { return results[i].ToAlias < results[j].ToAlias })
+	}
+	if len(failures) > 0 {
+		return results, fmt.Errorf("group delivery: %s", strings.Join(failures, ", "))
+	}
+	return results, nil
 }
+
 func (manager *Manager) Listen(id string, timeout time.Duration) (Message, error) {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -104,33 +133,25 @@ func (manager *Manager) Listen(id string, timeout time.Duration) (Message, error
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
-		registry, err := state.Open(manager.Paths.StateDir)
-		if err != nil {
-			return Message{}, err
+		msg, err := manager.Receive(id)
+		if err != nil || msg.ID != "" {
+			return msg, err
 		}
-		agent := registry.Agents[id]
-		if agent == nil || agent.Released {
-			registry.Close()
-			return Message{}, fmt.Errorf("managed pane required")
-		}
-		if pending := registry.Pending(id); pending != nil {
-			if pending.Status != "queued" {
-				registry.Close()
-				return Message{}, fmt.Errorf("uncertain message %s", pending.ID)
+		for {
+			select {
+			case <-timer.C:
+				return Message{}, nil
+			case err := <-watcher.Errors:
+				return Message{}, err
+			case event, open := <-watcher.Events:
+				if !open {
+					return Message{}, fmt.Errorf("inbox watcher closed")
+				}
+				if filepath.Base(event.Name) != "registry.json" {
+					continue
+				}
 			}
-			pending.Status = "submitted"
-			agent.Awaiting = false
-			err = registry.Save()
-			registry.Close()
-			return *pending, err
-		}
-		registry.Close()
-		select {
-		case <-timer.C:
-			return Message{}, nil
-		case err := <-watcher.Errors:
-			return Message{}, err
-		case <-watcher.Events:
+			break
 		}
 	}
 }

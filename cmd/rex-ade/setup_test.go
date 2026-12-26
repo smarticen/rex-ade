@@ -23,13 +23,18 @@ func TestSetupFreshIdempotentAndPreservesInit(t *testing.T) {
 	}
 	for _, p := range []string{
 		res.SkillFile,
-		res.StatusHookFile,
 		filepath.Join(res.PluginDir, "init.lua"),
 		filepath.Join(res.PluginDir, "lua", "actions.lua"),
-		filepath.Join(res.PluginDir, "lua", "status_hook.lua"),
+		filepath.Join(res.PluginDir, "lua", "switcher.lua"),
 	} {
 		if info, err := os.Stat(p); err != nil || info.Size() == 0 {
 			t.Fatalf("expected non-empty file %s, err=%v", p, err)
+		}
+	}
+
+	for _, dir := range []string{paths.ConfigDir, filepath.Join(res.PluginDir, "lua")} {
+		if _, err := os.Stat(filepath.Join(dir, "status_hook.lua")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected status script in %s", dir)
 		}
 	}
 
@@ -92,5 +97,85 @@ func TestEnsureRuntimeAssetsNonDestructive(t *testing.T) {
 	got, _ := os.ReadFile(paths.SkillFile)
 	if string(got) != custom {
 		t.Fatalf("expected existing SKILL.md to be preserved, got %q", string(got))
+	}
+}
+
+func TestSetupHonorsCustomOptionsAndLuaReturn(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "init.lua")
+	for _, code := range []string{
+		`local plugin = require 'plugins.rex-ade'` + "\nplugin.setup({keybindings=false})",
+		`require( "plugins.rex-ade" ).setup({ bin = "/usr/local/bin/rex-ade" })`,
+	} {
+		if err := os.WriteFile(file, []byte(code), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := ensureRexInitRequire(file); err != nil || changed {
+			t.Fatalf("modified custom plugin config: %v %v", changed, err)
+		}
+	}
+	code := "-- require('plugins.rex-ade')\r\nlocal options = {}\r\nreturn options\r\n"
+	if err := os.WriteFile(file, []byte(code), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := ensureRexInitRequire(file); err != nil || !changed {
+		t.Fatalf("update: %v %v", changed, err)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil || !strings.HasSuffix(string(data), rexRequireLine+"\r\nreturn options\r\n") {
+		t.Fatalf("plugin after return or wrong EOL: %q %v", data, err)
+	}
+}
+
+func TestSetupIdentifiesMultilineRegistrations(t *testing.T) {
+	for _, content := range []string{
+		"local plugin = require(\n -- local keybindings\n 'plugins.rex-ade'\n)",
+		"local ok, mod = pcall(require, 'plugins.rex-ade')",
+		"local mod = require [=[plugins.rex-ade]=]",
+		`local cmd = "--test"; require("plugins.rex-ade").setup({})`,
+	} {
+		if pos, err := pluginInsertion(content); err != nil || pos != -1 {
+			t.Fatalf("missed require in %q: %d, %v", content, pos, err)
+		}
+	}
+}
+
+func TestSetupPreservesCommentsStringsAndNestedReturns(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "init.lua")
+	before := `--[=[
+require("plugins.rex-ade").setup({})
+return {}
+]=]
+local examples = [[require("plugins.rex-ade")]]
+local msg = "require('plugins.rex-ade')"
+local function profile()
+ if msg then
+return { key = "--" }
+ end
+ return {}
+end
+`
+	for _, after := range []string{"  return(profile())", "return\tprofile()\n", "return\r\n", ""} {
+		if err := os.WriteFile(file, []byte(before+after), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if updated, err := ensureRexInitRequire(file); err != nil || !updated {
+			t.Fatal(updated, err)
+		}
+		got, err := os.ReadFile(file)
+		if err != nil || !strings.HasPrefix(string(got), before) || !strings.HasSuffix(string(got), after) ||
+			strings.Count(string(got), rexRequireMarker) != 1 {
+			t.Fatalf("unexpected edit %q %v", got, err)
+		}
+		if updated, err := ensureRexInitRequire(file); err != nil || updated {
+			t.Fatal("repeated edit", err)
+		}
+	}
+	for _, code := range []string{"--[=[ unclosed", "local s = 'incomplete"} {
+		if err := os.WriteFile(file, []byte(code), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if updated, err := ensureRexInitRequire(file); err == nil || updated {
+			t.Fatal("modified incomplete config", updated, err)
+		}
 	}
 }

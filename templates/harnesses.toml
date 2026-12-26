@@ -2,10 +2,13 @@
 # Copy to ~/.config/rex-ade/harnesses.toml (or run: rex-ade doctor --write-harnesses).
 # Only harnesses whose binary is actually detected on PATH are usable.
 #
-# Permission levels (to avoid repetitive approval prompts):
-#   readonly -> read-only / plan-only
-#   auto     -> autonomous workspace edits with minimal prompts
-#   full     -> full unrestricted / bypass approvals (default for codex & claude)
+# Team permissions
+#   native       Use the CLI's own settings.
+#   readonly     Require an explicit read-only or plan flag.
+#   auto, full   Use the configured flag. Empty flags keep native behavior.
+#   collaborate  Standard Codex only. Allows workspace, network and ADE state access.
+# Omitting permission in team.md retains the legacy full default. The built-in
+# full flags for Codex, Claude and agy bypass normal approval prompts.
 
 [harnesses.codex]
 display_name = "OpenAI Codex CLI"

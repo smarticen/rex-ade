@@ -151,3 +151,39 @@ func TestResolvePriority(t *testing.T) {
 		t.Fatalf("expected invalid scope error, got %v", err)
 	}
 }
+
+func TestBrokenSessionCannotRedirectAnEditToTheProject(t *testing.T) {
+	paths, key, project := historyFixture(t)
+	if err := os.WriteFile(project, []byte(handwrittenTeam), 0600); err != nil {
+		t.Fatal(err)
+	}
+	session := paths.TaskTeamFilePath(key, "task")
+	if err := os.Mkdir(session, 0700); err != nil {
+		t.Fatal(err)
+	}
+	opts := ResolveOptions{Paths: paths, ProjectKey: key, TaskID: "task", TaskTeamFile: project}
+	if got, err := Resolve(opts); err == nil {
+		t.Fatalf("invalid override silently selected %+v", got)
+	}
+	opts.Scope = "project"
+	if got, err := Resolve(opts); err != nil || got.Path != project || !got.Exists {
+		t.Fatalf("explicit project scope failed: %+v, %v", got, err)
+	}
+	opts.Scope = ""
+	opts.ProjectKey = "../outside"
+	if _, err := Resolve(opts); err == nil {
+		t.Fatal("project key escaped the team directory")
+	}
+}
+
+func TestMissingBindingFallsBackToExistingSession(t *testing.T) {
+	p, key, _ := historyFixture(t)
+	session := p.TaskTeamFilePath(key, "task")
+	if err := os.WriteFile(session, []byte(handwrittenTeam), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Resolve(ResolveOptions{Paths: p, ProjectKey: key, TaskID: "task", TaskTeamFile: filepath.Join(t.TempDir(), "deleted.md")})
+	if err != nil || got.Path != session || got.SessionPath != session || got.Scope != ScopeSession {
+		t.Fatalf("resolution %+v, %v", got, err)
+	}
+}

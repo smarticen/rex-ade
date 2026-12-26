@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/terminal"
 )
 
 func workerCommand(harness string, base []string, role, assignment string) ([]string, error) {
@@ -37,12 +38,11 @@ func (scheduler *Scheduler) Delegate(parent, member, assignment string, wait fun
 	if parent == "" || strings.TrimSpace(assignment) == "" {
 		return "", fmt.Errorf("lead and assignment required")
 	}
-	registry, err := state.Open(scheduler.Paths.StateDir)
+	registry, err := state.Snapshot(scheduler.Paths.StateDir)
 	if err != nil {
 		return "", err
 	}
 	lead := registry.Agents[parent]
-	registry.Close()
 	if lead == nil || !lead.Lead || !lead.Manual || lead.Released {
 		return "", fmt.Errorf("only an active manual lead may delegate")
 	}
@@ -50,20 +50,15 @@ func (scheduler *Scheduler) Delegate(parent, member, assignment string, wait fun
 	if err != nil {
 		return "", err
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-	worker, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: lead.Session, WindowID: lead.Window, TaskSlug: lead.Task, Member: member, WorkDir: cwd, Parent: parent, Assignment: assignment})
+	worker, err := scheduler.SpawnMember(record, SpawnOptions{SessionID: lead.Session, WindowID: lead.Window, TaskSlug: lead.Task, Member: member, Parent: parent, Assignment: assignment})
 	if err != nil {
 		return "", err
 	}
 	waitErr := wait(worker.Block.ID)
-	registry, err = state.Open(scheduler.Paths.StateDir)
+	registry, err = state.Snapshot(scheduler.Paths.StateDir)
 	if err != nil {
 		return "", err
 	}
-	defer registry.Close()
 	result := registry.Agents[worker.Block.ID]
 	if result == nil || result.Parent != parent {
 		return "", fmt.Errorf("worker identity changed")
@@ -81,12 +76,18 @@ func (scheduler *Scheduler) Delegate(parent, member, assignment string, wait fun
 }
 
 func RunWorker(root, id string, command []string) error {
-	registry, err := state.Open(root)
+	// Rex may start the child before the spawning process commits the pane.
+	// Wait for that layout operation, then release before running the agent.
+	unlock, err := state.LockOperation(root, "layout")
+	if err != nil {
+		return err
+	}
+	registry, err := state.Snapshot(root)
+	unlock()
 	if err != nil {
 		return err
 	}
 	agent := registry.Agents[id]
-	registry.Close()
 	if agent == nil || agent.Parent == "" || agent.Phase != "working" || agent.Released || len(command) < 2 {
 		return fmt.Errorf("no active assignment")
 	}
@@ -95,7 +96,7 @@ func RunWorker(root, id string, command []string) error {
 	child.Stdout = io.MultiWriter(os.Stdout, &output)
 	child.Stderr = os.Stderr
 	runErr := child.Run()
-	report := strings.TrimSpace(output.String())
+	report := strings.TrimSpace(terminal.PlainText(output.String()))
 	phase := "completed"
 	if runErr == nil && report == "" {
 		runErr = fmt.Errorf("empty worker report")

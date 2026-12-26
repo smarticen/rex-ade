@@ -1,13 +1,13 @@
 package mailbox
 
 import (
-	"github.com/smarticen/rex-ade/internal/state"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
 )
 
 func TestCollisionSafeQueueAndFlushAndReply(t *testing.T) {
@@ -62,7 +62,7 @@ func TestCollisionSafeQueueAndFlushAndReply(t *testing.T) {
 		t.Fatalf("message should not have been injected while working")
 	}
 
-	// Simulate OSC 7501 transition to done -> Lua hook calls Flush
+	// Observe a new OSC 7501 state on the next Flush
 	rb := mc.Blocks[rev.ID]
 	rb.ProgramStatus = rex.StatusDone
 	mc.Blocks[rev.ID] = rb
@@ -140,10 +140,10 @@ func TestSteerWhileWorkingAndQueueWhileBlocked(t *testing.T) {
 		t.Fatalf("expected queued while blocked, got res=%+v sent=%d err=%v", blockedRes, len(mc.Sent[lead.ID]), err)
 	}
 
-	// Transition blocked -> working immediately steers the queued message via Event.
+	// Transition blocked -> working immediately steers the queued message on the next probe.
 	lb.ProgramStatus = rex.StatusWorking
 	mc.Blocks[lead.ID] = lb
-	n, err := mgr.Event(lead.ID, rex.StatusWorking)
+	n, err := mgr.Flush(lead.ID)
 	if err != nil || n != 1 || len(mc.Sent[lead.ID]) != 3 || !strings.Contains(mc.Sent[lead.ID][2], "queued during approval") {
 		t.Fatalf("expected blocked->working to steer queued message, n=%d sent=%v err=%v", n, mc.Sent[lead.ID], err)
 	}

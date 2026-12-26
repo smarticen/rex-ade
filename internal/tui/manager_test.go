@@ -10,7 +10,11 @@ import (
 
 	"github.com/smarticen/rex-ade/internal/config"
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/terminal"
 )
+
+var stripANSI = terminal.StripANSI
+var displayWidth = terminal.Width
 
 func sampleProjects() []config.ProjectRecord {
 	return []config.ProjectRecord{
@@ -31,15 +35,35 @@ func clickCenter(b rect) Event {
 	return clickAt(b.x1+(b.x2-b.x1)/2, b.y1)
 }
 
-func findTabHit(t *testing.T, hits []hitTab, tab ManagerTab) hitTab {
+func (m *ManagerModel) rows(heading bool) []hitRow {
+	var rows []hitRow
+	for _, h := range m.rowHits {
+		if h.id.heading == heading {
+			rows = append(rows, h)
+		}
+	}
+	return rows
+}
+
+func (m *ManagerModel) visibleTasks() []*state.Task {
+	var rows []*state.Task
+	for _, r := range m.nodes {
+		if r.task != nil {
+			rows = append(rows, r.task)
+		}
+	}
+	return rows
+}
+
+func rowFor(t *testing.T, m *ManagerModel, id string) hitRow {
 	t.Helper()
-	for _, h := range hits {
-		if h.tab == tab {
+	for _, h := range m.rowHits {
+		if !h.id.heading && h.id.taskID == id || h.id.heading && h.id.project.key == id {
 			return h
 		}
 	}
-	t.Fatalf("no tab hit for tab %v in %+v", tab, hits)
-	return hitTab{}
+	t.Fatalf("no row for %q in %+v", id, m.rowHits)
+	return hitRow{}
 }
 
 func findButtonHit(t *testing.T, hits []hitButton, action string) hitButton {
@@ -64,7 +88,7 @@ func assertHitCovers(t *testing.T, plain string, box rect, want string) {
 		t.Fatalf("hit box %+v out of plain line range (%d cols): %q", box, len(runes), plain)
 	}
 	seg := strings.TrimSpace(string(runes[box.x1-1 : box.x2]))
-	if seg != want {
+	if strings.Join(strings.Fields(seg), " ") != want {
 		t.Fatalf("hit box %+v covers %q, want %q (line %q)", box, seg, want, plain)
 	}
 }
@@ -72,84 +96,79 @@ func assertHitCovers(t *testing.T, plain string, box rect, want string) {
 // Compile-time check that the exported entry point has the required signature.
 var _ func(ManagerOptions) (ManagerResult, error) = RunManager
 
-func TestManagerClickTabSwitch(t *testing.T) {
-	m := NewManagerModel(ManagerOptions{
-		Tasks:        sampleTasks(),
-		Projects:     sampleProjects(),
-		ProjectRoot:  "/Users/dev/app",
-		InitialTab:   TabTasks,
-		InitialScope: ScopeClosed,
-	})
-	out := m.Render(110, 28)
-	rows := strings.Split(out, "\n")
-	plainHeader := stripANSI(rows[0])
-
-	projHit := findTabHit(t, m.tabHits, TabProjects)
-	taskHit := findTabHit(t, m.tabHits, TabTasks)
-	assertHitCovers(t, plainHeader, projHit.box, "Projects")
-	assertHitCovers(t, plainHeader, taskHit.box, "Tasks")
-
-	// Click the Projects tab label.
-	res, done := m.HandleEvent(clickCenter(projHit.box))
-	if done || res != (ManagerResult{}) {
-		t.Fatalf("clicking Projects tab should switch without exiting, got %+v done=%v", res, done)
+func TestManagerOneTreeClickAndKeyboard(t *testing.T) {
+	m := NewManagerModel(managerFixture())
+	view := stripANSI(m.Render(110, 28))
+	if !strings.Contains(view, "All tasks ▾") || strings.Contains(view, "Linked") || !strings.Contains(view, "▾ app") ||
+		!strings.Contains(view, "登录重构") || len(m.rows(true)) != 3 || len(m.rows(false)) != 4 {
+		t.Fatalf("expected all parents and children together: %s", view)
 	}
-	if m.tab != TabProjects {
-		t.Fatalf("expected TabProjects after click, got %v", m.tab)
+	p := rowFor(t, m, "proj-app")
+	child := rowFor(t, m, "auth-refactor")
+	if p.index+1 != child.index {
+		t.Fatal("child is not under parent")
 	}
-
-	// Re-render and verify Projects tab content is active.
-	out = m.Render(110, 28)
-	if plain := stripANSI(out); !strings.Contains(plain, "Projects (2)") || !strings.Contains(plain, "proj-app") {
-		t.Fatalf("expected projects list after tab switch, got:\n%s", plain)
+	m.HandleEvent(clickCenter(child.box))
+	m.HandleEvent(keyRune('p'))
+	if m.selected != p.index || len(m.nodes) != 7 {
+		t.Fatal("p did not select parent in place")
 	}
-	taskHit = findTabHit(t, m.tabHits, TabTasks)
-	res, done = m.HandleEvent(clickCenter(taskHit.box))
-	if done || m.tab != TabTasks {
-		t.Fatalf("clicking Tasks tab should switch back, got tab=%v done=%v res=%+v", m.tab, done, res)
+	m.HandleEvent(keyRune('t'))
+	if m.selected != child.index {
+		t.Fatal("t did not enter first task")
+	}
+	m.HandleEvent(Event{Key: KeyLeft})
+	m.HandleEvent(Event{Key: KeyLeft})
+	if len(m.nodes) != 5 || !m.folds()[p.id.project] || m.selected != p.index {
+		t.Fatal("left did not fold project")
+	}
+	m.Render(110, 28)
+	m.HandleEvent(clickAt(p.foldEnd, p.box.y1))
+	if len(m.nodes) != 7 || m.selected != p.index || m.folds()[p.id.project] {
+		t.Fatal("disclosure did not expand")
+	}
+	m.HandleEvent(Event{Key: KeyRight})
+	if m.selectedTask().ID != "auth-refactor" {
+		t.Fatal("right did not enter first child")
+	}
+	m.HandleEvent(keyRune(' '))
+	if !m.folds()[p.id.project] || m.selected != p.index {
+		t.Fatal("space did not fold current branch")
+	}
+	m.HandleEvent(keyRune('/'))
+	m.HandleEvent(keyRune('p'))
+	if m.query != "p" || m.mode != modeSearch {
+		t.Fatal("shortcut leaked out of search")
+	}
+	m.HandleEvent(Event{Key: KeyEsc})
+	if !m.folds()[p.id.project] {
+		t.Fatal("search discarded fold state")
 	}
 }
 
-func TestManagerKeyboardTabSwitch(t *testing.T) {
-	m := NewManagerModel(ManagerOptions{
-		Tasks:        sampleTasks(),
-		Projects:     sampleProjects(),
-		ProjectRoot:  "/Users/dev/app",
-		InitialTab:   TabTasks,
-		InitialScope: ScopeClosed,
-	})
-	m.Render(110, 28)
-
-	// p switches to Projects.
-	if _, done := m.HandleEvent(keyRune('p')); done || m.tab != TabProjects {
-		t.Fatalf("p should switch to Projects, tab=%v done=%v", m.tab, done)
-	}
-	m.Render(110, 28)
-	// t switches back to Tasks.
-	if _, done := m.HandleEvent(keyRune('t')); done || m.tab != TabTasks {
-		t.Fatalf("t should switch to Tasks, tab=%v done=%v", m.tab, done)
-	}
-	m.Render(110, 28)
-
-	// In search mode, p is typed into the query instead of switching tabs.
-	m.HandleEvent(keyRune('/'))
-	m.HandleEvent(keyRune('p'))
-	if m.tab != TabTasks {
-		t.Fatalf("p in search mode must not switch tabs, tab=%v", m.tab)
-	}
-	if m.query != "p" {
-		t.Fatalf("expected search query %q, got %q", "p", m.query)
-	}
-	m.HandleEvent(Event{Kind: EventKey, Key: KeyEsc}) // exit search mode
-
-	// On Projects tab, p is a no-op and t switches back.
-	m.switchTab(TabProjects)
-	m.Render(110, 28)
-	if _, done := m.HandleEvent(keyRune('p')); done || m.tab != TabProjects {
-		t.Fatalf("p on Projects tab should stay, tab=%v done=%v", m.tab, done)
-	}
-	if _, done := m.HandleEvent(keyRune('t')); done || m.tab != TabTasks {
-		t.Fatalf("t on Projects tab should switch to Tasks, tab=%v done=%v", m.tab, done)
+func TestTreeExpandAllAndLegacyFocus(t *testing.T) {
+	for _, entry := range []TreeFocus{FocusTask, FocusProject} {
+		opts := managerFixture()
+		opts.InitialFocus = entry
+		m := NewManagerModel(opts)
+		if (m.selectedProjectRec() != nil) != (entry == FocusProject) {
+			t.Fatal("wrong initial focus")
+		}
+		m.Render(130, 28)
+		m.HandleEvent(keyRune('?'))
+		m.Render(130, 28)
+		m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "fold-all").box))
+		if !m.allFolded() || len(m.nodes) != 3 || m.selectedProjectRec() == nil {
+			t.Fatal("fold all lost parent")
+		}
+		m.HandleEvent(keyRune('z'))
+		if m.allFolded() || len(m.nodes) != 7 {
+			t.Fatal("expand all failed")
+		}
+		m.HandleEvent(keyRune('p'))
+		if m.selectedProjectRec().Key != "proj-app" {
+			t.Fatal("p did not reach next parent")
+		}
 	}
 }
 
@@ -158,29 +177,38 @@ func TestManagerTaskActiveScopeAndScopes(t *testing.T) {
 		Tasks:        sampleTasks(),
 		Projects:     sampleProjects(),
 		ProjectRoot:  "/Users/dev/app",
-		InitialTab:   TabTasks,
+		InitialFocus: FocusTask,
 		InitialScope: ScopeClosed,
 	})
+	m.Render(130, 28)
+	m.HandleEvent(clickCenter(findButtonHit(t, m.auxHits, "scope").box))
 	out := m.Render(130, 28)
 	if len(m.scopeHits) != 4 {
-		t.Fatalf("expected 4 scope pills (Closed, This Dir, All, Active), got %d", len(m.scopeHits))
+		t.Fatalf("expected 4 filter choices (Closed, This folder, All tasks, Active), got %d", len(m.scopeHits))
 	}
 	wantScopes := []Scope{ScopeClosed, ScopeHere, ScopeAll, ScopeActive}
 	for i, want := range wantScopes {
 		if m.scopeHits[i].scope != want {
-			t.Fatalf("scope pill %d = %v, want %v", i, m.scopeHits[i].scope, want)
+			t.Fatalf("filter row %d = %v, want %v", i, m.scopeHits[i].scope, want)
 		}
 	}
-	plainHeader := stripANSI(strings.Split(out, "\n")[0])
-	if !strings.Contains(plainHeader, "Active 1") {
-		t.Fatalf("expected header to show Active 1, got %q", plainHeader)
+	plainHeader := stripANSI(strings.Split(out, "\n")[m.scopeHits[3].box.y1-1])
+	assertHitCovers(t, plainHeader, m.scopeHits[3].box, "Active (1) 4")
+	if !strings.Contains(stripANSI(out), "› Closed (2) ✓") {
+		t.Fatal("closed scope missing")
 	}
-	assertHitCovers(t, plainHeader, m.scopeHits[3].box, "Active 1")
+	if !strings.Contains(stripANSI(out), "All tasks (4)") {
+		t.Fatal("wrong closed count")
+	}
 
 	// Key 4 selects the Active scope and shows only active tasks.
 	m.HandleEvent(keyRune('4'))
 	if m.scope != ScopeActive {
 		t.Fatalf("key 4 should select ScopeActive, got %v", m.scope)
+	}
+	active := m.Render(130, 28)
+	if !strings.Contains(stripANSI(active), "Active ▾") || m.scopeCounts[m.scope] != 1 {
+		t.Fatal("active scope and count missing")
 	}
 	vis := m.visibleTasks()
 	if len(vis) != 1 || vis[0].ID != "live-tab" {
@@ -215,49 +243,51 @@ func TestManagerTaskActiveScopeAndScopes(t *testing.T) {
 		t.Fatalf("Shift+Tab from Closed should wrap to Active, got %v", m.scope)
 	}
 
-	// Clicking the Active pill selects it, and the empty state renders cleanly.
+	m.HandleEvent(keyRune('s'))
+	m.Render(130, 28)
 	m.HandleEvent(clickCenter(m.scopeHits[3].box))
 	if m.scope != ScopeActive || len(m.visibleTasks()) != 1 {
-		t.Fatalf("clicking Active pill should select ScopeActive with 1 task, scope=%v count=%d", m.scope, len(m.visibleTasks()))
+		t.Fatalf("clicking Active should select ScopeActive with 1 task, scope=%v count=%d", m.scope, len(m.visibleTasks()))
 	}
 
-	// Clicking All pill reveals everything again.
+	m.HandleEvent(keyRune('s'))
+	m.Render(130, 28)
 	m.HandleEvent(clickCenter(m.scopeHits[2].box))
 	if m.scope != ScopeAll || len(m.visibleTasks()) != 4 {
-		t.Fatalf("clicking All pill should select ScopeAll, scope=%v count=%d", m.scope, len(m.visibleTasks()))
+		t.Fatalf("clicking All should select ScopeAll, scope=%v count=%d", m.scope, len(m.visibleTasks()))
 	}
 }
 
 func TestManagerProjectRowClickAndDoubleClickOpen(t *testing.T) {
 	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
 	m := NewManagerModel(ManagerOptions{
-		Tasks:       sampleTasks(),
-		Projects:    sampleProjects(),
-		ProjectRoot: "/Users/dev/app",
-		InitialTab:  TabProjects,
+		Tasks:        sampleTasks(),
+		Projects:     sampleProjects(),
+		ProjectRoot:  "/Users/dev/app",
+		InitialFocus: FocusProject,
 	})
 	m.nowFn = func() time.Time { return now }
 	m.Render(110, 28)
-	if len(m.projectRowHits) != 2 {
-		t.Fatalf("expected 2 project rows, got %d", len(m.projectRowHits))
+	if len(m.rows(true)) != 2 {
+		t.Fatalf("expected 2 project rows, got %d", len(m.rows(true)))
 	}
-	row0 := m.projectRowHits[0]
-	row1 := m.projectRowHits[1]
-	if row0.key != "proj-app" || row1.key != "proj-empty" {
+	row0 := m.rows(true)[0]
+	row1 := m.rows(true)[1]
+	if row0.id.project.key != "proj-app" || row1.id.project.key != "proj-empty" {
 		t.Fatalf("unexpected project row order: %+v %+v", row0, row1)
 	}
 
 	// Single click row 1 selects it without exiting.
 	res, done := m.HandleEvent(clickCenter(row1.box))
-	if done || m.selectedProject != 1 {
-		t.Fatalf("single click row 1 should select without exit, selected=%d done=%v res=%+v", m.selectedProject, done, res)
+	if done || m.selected != row1.index {
+		t.Fatalf("single click row 1 should select without exit, selected=%d done=%v res=%+v", m.selected, done, res)
 	}
 
 	// Single click row 0 selects it...
 	now = now.Add(time.Second)
 	res, done = m.HandleEvent(clickCenter(row0.box))
-	if done || m.selectedProject != 0 {
-		t.Fatalf("single click row 0 should select, selected=%d done=%v res=%+v", m.selectedProject, done, res)
+	if done || m.selected != row0.index {
+		t.Fatalf("single click row 0 should select, selected=%d done=%v res=%+v", m.selected, done, res)
 	}
 
 	// ...and a second click within 450ms opens it.
@@ -280,14 +310,14 @@ func TestManagerProjectRowClickAndDoubleClickOpen(t *testing.T) {
 		t.Fatalf("slow third click should not open, got %+v", res)
 	}
 
-	// Mouse wheel moves project selection.
+	// Mouse wheel traverses parent and child rows.
 	m.HandleEvent(Event{Kind: EventMouse, Mouse: MouseWheelDown})
-	if m.selectedProject != 1 {
-		t.Fatalf("wheel down should select row 1, got %d", m.selectedProject)
+	if m.selected != row0.index+1 {
+		t.Fatalf("wheel down should select row 1, got %d", m.selected)
 	}
 	m.HandleEvent(Event{Kind: EventMouse, Mouse: MouseWheelUp})
-	if m.selectedProject != 0 {
-		t.Fatalf("wheel up should select row 0, got %d", m.selectedProject)
+	if m.selected != row0.index {
+		t.Fatalf("wheel up should select row 0, got %d", m.selected)
 	}
 
 	// Keyboard Enter and O also open the selected project.
@@ -304,10 +334,10 @@ func TestManagerProjectRowClickAndDoubleClickOpen(t *testing.T) {
 func TestManagerProjectForgetConfirm(t *testing.T) {
 	var forgotten []string
 	m := NewManagerModel(ManagerOptions{
-		Tasks:       sampleTasks(),
-		Projects:    sampleProjects(),
-		ProjectRoot: "/Users/dev/app",
-		InitialTab:  TabProjects,
+		Tasks:        sampleTasks(),
+		Projects:     sampleProjects(),
+		ProjectRoot:  "/Users/dev/app",
+		InitialFocus: FocusProject,
 		OnForget: func(key string) error {
 			forgotten = append(forgotten, key)
 			return nil
@@ -315,19 +345,19 @@ func TestManagerProjectForgetConfirm(t *testing.T) {
 	})
 	m.Render(110, 28)
 
-	// Select the second project and press f, then cancel with n.
-	m.HandleEvent(Event{Kind: EventKey, Key: KeyDown})
+	// Select the empty project and press f, then cancel with n.
+	m.HandleEvent(clickCenter(rowFor(t, m, "proj-empty").box))
 	m.HandleEvent(keyRune('f'))
-	if m.projMode != projModeConfirmForget {
-		t.Fatalf("f should enter forget confirmation, mode=%v", m.projMode)
+	if m.mode != modeConfirmForget {
+		t.Fatalf("f should enter forget confirmation, mode=%v", m.mode)
 	}
 	plain := stripANSI(m.Render(110, 28))
 	if !strings.Contains(plain, `Forget project "empty"`) {
 		t.Fatalf("expected forget confirmation prompt, got:\n%s", plain)
 	}
 	m.HandleEvent(keyRune('n'))
-	if m.projMode != projModeNormal || len(forgotten) != 0 || len(m.projects) != 2 {
-		t.Fatalf("n should cancel forget, mode=%v forgotten=%v projects=%d", m.projMode, forgotten, len(m.projects))
+	if m.mode != modeNormal || len(forgotten) != 0 || len(m.projects) != 2 {
+		t.Fatalf("n should cancel forget, mode=%v forgotten=%v projects=%d", m.mode, forgotten, len(m.projects))
 	}
 
 	// Forget via keyboard confirm (y) removes the row and stays on Projects.
@@ -342,30 +372,43 @@ func TestManagerProjectForgetConfirm(t *testing.T) {
 	if len(m.projects) != 1 || m.projects[0].Key != "proj-app" {
 		t.Fatalf("expected proj-empty removed, got %+v", m.projects)
 	}
-	if m.tab != TabProjects {
-		t.Fatalf("forget should stay on Projects tab, got %v", m.tab)
+	if m.selectedProjectRec() == nil || m.current().group.Registered {
+		t.Fatal("forgotten project retained registration actions")
 	}
 	plain = stripANSI(m.Render(110, 28))
 	if strings.Contains(plain, "Forget project") || !strings.Contains(plain, "Forgot empty") {
 		t.Fatalf("expected success status after forget, got:\n%s", plain)
 	}
 
-	// Forget via the clickable footer button, cancelled with Esc.
-	hit := findButtonHit(t, m.projectButtonHits, "forget")
+	// Old tasks stay under their parent without granting Open or Forget.
+	if m.selectedProjectRec().Root != "/Users/dev/empty" {
+		t.Fatal("lost history")
+	}
+	for _, a := range m.actions() {
+		if a.name == "open" || a.name == "forget" {
+			t.Fatal("historical group offered a registration action")
+		}
+	}
+	m.HandleEvent(clickCenter(rowFor(t, m, "proj-app").box))
+	m.Render(110, 28)
+	// Forget via the action menu, cancelled with Esc.
+	m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "more").box))
+	m.Render(110, 28)
+	hit := findButtonHit(t, m.buttonHits, "forget")
 	m.HandleEvent(clickCenter(hit.box))
-	if m.projMode != projModeConfirmForget {
-		t.Fatalf("clicking Forget should enter confirmation, mode=%v", m.projMode)
+	if m.mode != modeConfirmForget {
+		t.Fatalf("clicking Forget should enter confirmation, mode=%v", m.mode)
 	}
 	m.HandleEvent(Event{Kind: EventKey, Key: KeyEsc})
-	if m.projMode != projModeNormal || len(m.projects) != 1 {
-		t.Fatalf("Esc should cancel forget, mode=%v projects=%d", m.projMode, len(m.projects))
+	if m.mode != modeNormal || len(m.projects) != 1 {
+		t.Fatalf("Esc should cancel forget, mode=%v projects=%d", m.mode, len(m.projects))
 	}
 
 	// Forget callback error keeps the row.
 	errM := NewManagerModel(ManagerOptions{
-		Projects:   sampleProjects(),
-		InitialTab: TabProjects,
-		OnForget:   func(key string) error { return errors.New("boom") },
+		Projects:     sampleProjects(),
+		InitialFocus: FocusProject, InitialScope: ScopeAll,
+		OnForget: func(key string) error { return errors.New("boom") },
 	})
 	errM.Render(110, 28)
 	errM.HandleEvent(keyRune('f'))
@@ -384,7 +427,7 @@ func TestManagerTaskRenameArchiveDelete(t *testing.T) {
 		Tasks:        sampleTasks(),
 		Projects:     sampleProjects(),
 		ProjectRoot:  "/Users/dev/app",
-		InitialTab:   TabTasks,
+		InitialFocus: FocusTask,
 		InitialScope: ScopeClosed,
 		OnRename: func(id, name string) (*state.Task, error) {
 			renamedTo = id + ":" + name
@@ -400,11 +443,11 @@ func TestManagerTaskRenameArchiveDelete(t *testing.T) {
 		},
 	})
 	m.Render(110, 28)
-	if len(m.rowHits) != 2 {
+	if len(m.rows(false)) != 2 {
 		t.Fatalf("expected 2 closed task rows, got %d", len(m.rowHits))
 	}
 	// Select the second closed task (auth-refactor, under /Users/dev/app).
-	m.HandleEvent(Event{Kind: EventKey, Key: KeyDown})
+	m.HandleEvent(clickCenter(rowFor(t, m, "auth-refactor").box))
 	if m.selectedTask() == nil || m.selectedTask().ID != "auth-refactor" {
 		t.Fatalf("expected auth-refactor selected, got %+v", m.selectedTask())
 	}
@@ -433,7 +476,7 @@ func TestManagerTaskRenameArchiveDelete(t *testing.T) {
 	var target rect
 	foundTarget := false
 	for _, h := range m.rowHits {
-		if h.taskID == "auth-refactor" {
+		if h.id.taskID == "auth-refactor" {
 			target = h.box
 			foundTarget = true
 		}
@@ -457,7 +500,8 @@ func TestManagerTaskRenameArchiveDelete(t *testing.T) {
 	m.HandleEvent(keyRune('1'))
 	m.Render(110, 28)
 
-	// Rename/delete via footer mouse buttons as well.
+	// Contextual commands are reachable from the same Actions menu.
+	m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "more").box))
 	m.Render(110, 28)
 	renameHit := findButtonHit(t, m.buttonHits, "rename")
 	m.HandleEvent(clickCenter(renameHit.box))
@@ -465,6 +509,8 @@ func TestManagerTaskRenameArchiveDelete(t *testing.T) {
 		t.Fatalf("clicking Rename should enter rename mode, mode=%v", m.mode)
 	}
 	m.HandleEvent(Event{Kind: EventKey, Key: KeyEsc})
+	m.Render(110, 28)
+	m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "more").box))
 	m.Render(110, 28)
 	deleteHit := findButtonHit(t, m.buttonHits, "delete")
 	m.HandleEvent(clickCenter(deleteHit.box))
@@ -478,30 +524,34 @@ func TestManagerTasksFooterMouseHitTesting(t *testing.T) {
 	m := NewManagerModel(ManagerOptions{
 		Tasks:        sampleTasks(),
 		Projects:     sampleProjects(),
-		ProjectRoot:  "/Users/dev/app",
-		InitialTab:   TabTasks,
+		ProjectRoot:  "/Users/dev/empty",
+		InitialFocus: FocusTask,
 		InitialScope: ScopeClosed,
 	})
 	out := m.Render(110, 28)
 	rows := strings.Split(out, "\n")
-	plainFooter := stripANSI(rows[len(rows)-2]) // footer is the final line (trailing "\n" adds empty element)
-	if len(m.buttonHits) != 6 {
-		t.Fatalf("expected 6 task footer buttons, got %d", len(m.buttonHits))
+	plainFooter := stripANSI(rows[m.buttonHits[0].box.y1-1])
+	if len(m.buttonHits) != 2 || strings.Contains(plainFooter, "Fresh") || strings.Contains(plainFooter, "Rename") {
+		t.Fatalf("expected primary action, Details and Actions, got %q", plainFooter)
 	}
 	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "resume").box, "↵ Resume")
-	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "fresh").box, "f Fresh")
-	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "rename").box, "r Rename")
-	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "archive").box, "a Archive")
-	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "delete").box, "d Delete")
-	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "quit").box, "q Quit")
+	assertHitCovers(t, plainFooter, findButtonHit(t, m.auxHits, "details").box, "→ Details")
+	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "more").box, "? Actions")
 
-	// Select auth-refactor (second closed row).
-	m.HandleEvent(Event{Kind: EventKey, Key: KeyDown})
+	// Traverse the second project's heading and then select auth-refactor.
+	m.HandleEvent(Event{Key: KeyDown})
+	m.HandleEvent(Event{Key: KeyDown})
 	if m.selectedTask() == nil || m.selectedTask().ID != "auth-refactor" {
 		t.Fatalf("expected auth-refactor selected, got %+v", m.selectedTask())
 	}
 
-	// Fresh button resumes fresh.
+	// Fresh is available without filling the footer with secondary commands.
+	m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "more").box))
+	menu := strings.Split(stripANSI(m.Render(110, 28)), "\n")
+	for _, action := range []struct{ name, label string }{{"fresh", "Start with New Chats f"}, {"rename", "Rename Task… r"}, {"quit", "Close Explorer q"}} {
+		h := findButtonHit(t, m.buttonHits, action.name)
+		assertHitCovers(t, menu[h.box.y1-1], h.box, action.label)
+	}
 	res, done := m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "fresh").box))
 	if !done || res.Action != ManagerResumeFresh || res.TaskID != "auth-refactor" {
 		t.Fatalf("Fresh button should return ManagerResumeFresh, got %+v done=%v", res, done)
@@ -512,7 +562,8 @@ func TestManagerTasksFooterMouseHitTesting(t *testing.T) {
 	if !done || res.Action != ManagerResume || res.TaskID != "auth-refactor" {
 		t.Fatalf("Resume button should return ManagerResume, got %+v done=%v", res, done)
 	}
-	// Quit button cancels.
+	// Closing from Actions cancels.
+	m.HandleEvent(keyRune('?'))
 	m.Render(110, 28)
 	res, done = m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "quit").box))
 	if !done || res.Action != ManagerCancel {
@@ -524,51 +575,52 @@ func TestManagerTasksFooterMouseHitTesting(t *testing.T) {
 	m2 := NewManagerModel(ManagerOptions{
 		Tasks:        sampleTasks(),
 		ProjectRoot:  "/Users/dev/app",
-		InitialTab:   TabTasks,
+		InitialFocus: FocusTask,
 		InitialScope: ScopeClosed,
 	})
 	m2.nowFn = func() time.Time { return now }
 	m2.Render(110, 28)
-	row0 := m2.rowHits[0].box
+	row0 := m2.rows(false)[0].box
 	if _, done := m2.HandleEvent(clickCenter(row0)); done {
 		t.Fatalf("first click should not exit")
 	}
 	now = now.Add(150 * time.Millisecond)
 	res, done = m2.HandleEvent(clickCenter(row0))
-	if !done || res.Action != ManagerResume || res.TaskID != "window-01a27852-9948-7854-9f5b-7c1ffc8a5c11" {
+	if !done || res.Action != ManagerResume || res.TaskID != "auth-refactor" {
 		t.Fatalf("double-click task row should resume, got %+v done=%v", res, done)
 	}
 }
 
 func TestManagerProjectsFooterMouseHitTesting(t *testing.T) {
 	m := NewManagerModel(ManagerOptions{
-		Tasks:       sampleTasks(),
-		Projects:    sampleProjects(),
-		ProjectRoot: "/Users/dev/app",
-		InitialTab:  TabProjects,
+		Tasks:        sampleTasks(),
+		Projects:     sampleProjects(),
+		ProjectRoot:  "/Users/dev/app",
+		InitialFocus: FocusProject,
 	})
 	out := m.Render(110, 28)
 	rows := strings.Split(out, "\n")
-	plainFooter := stripANSI(rows[len(rows)-2])
-	if len(m.projectButtonHits) != 3 {
-		t.Fatalf("expected 3 project footer buttons, got %d", len(m.projectButtonHits))
+	plainFooter := stripANSI(rows[m.buttonHits[0].box.y1-1])
+	if len(m.buttonHits) != 3 {
+		t.Fatalf("expected Open, Tasks, New Task and Actions, got %q", plainFooter)
 	}
-	assertHitCovers(t, plainFooter, findButtonHit(t, m.projectButtonHits, "open").box, "↵ Open")
-	assertHitCovers(t, plainFooter, findButtonHit(t, m.projectButtonHits, "forget").box, "f Forget")
-	assertHitCovers(t, plainFooter, findButtonHit(t, m.projectButtonHits, "quit").box, "q Quit")
+	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "open").box, "↵ Open")
+	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "new").box, "n New Task…")
+	assertHitCovers(t, plainFooter, findButtonHit(t, m.buttonHits, "more").box, "? Actions")
 
-	// Selecting row 1 then clicking Open opens that project.
-	m.HandleEvent(clickCenter(m.projectRowHits[1].box))
+	// Clicking Open acts on the selected project.
+	m.HandleEvent(clickCenter(rowFor(t, m, "proj-empty").box))
 	m.Render(110, 28)
-	res, done := m.HandleEvent(clickCenter(findButtonHit(t, m.projectButtonHits, "open").box))
+	res, done := m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "open").box))
 	want := ManagerResult{Action: ManagerOpenProject, ProjectKey: "proj-empty", ProjectRoot: "/Users/dev/empty"}
 	if !done || res != want {
 		t.Fatalf("Open button should open selected project, got %+v done=%v want %+v", res, done, want)
 	}
 
-	// Quit button cancels.
+	// Closing from Actions cancels.
+	m.HandleEvent(keyRune('?'))
 	m.Render(110, 28)
-	res, done = m.HandleEvent(clickCenter(findButtonHit(t, m.projectButtonHits, "quit").box))
+	res, done = m.HandleEvent(clickCenter(findButtonHit(t, m.buttonHits, "quit").box))
 	if !done || res.Action != ManagerCancel {
 		t.Fatalf("Quit button should return ManagerCancel, got %+v done=%v", res, done)
 	}
@@ -602,62 +654,56 @@ func TestManagerProjectPreviewAndTeamScope(t *testing.T) {
 		{Key: projKey, Root: projRoot, Repos: []string{"backend", "frontend"}, SessionLabel: "demo"},
 	}
 	m := NewManagerModel(ManagerOptions{
-		Tasks:       tasks,
-		Projects:    projects,
-		Paths:       paths,
-		ProjectRoot: projRoot,
-		InitialTab:  TabProjects,
+		Tasks:    tasks,
+		Projects: projects, InitialScope: ScopeAll,
+		Paths:        paths,
+		ProjectRoot:  projRoot,
+		InitialFocus: FocusProject,
 	})
 
-	// No project team.md yet -> preview shows "team blank".
+	// No project team.md yet -> preview shows "No team file".
 	plain := stripANSI(m.Render(120, 30))
-	for _, want := range []string{"demo", "team blank", projKey, projRoot, "2 · backend, frontend", "1 active · 1 closed", "2 repos · 1 active / 1 closed"} {
+	for _, want := range []string{"demo", "No team file", projRoot, "2 repos", "backend, frontend", "1 active · 1 closed", "active-one", "closed-one"} {
 		if !strings.Contains(plain, want) {
-			t.Fatalf("expected projects tab to contain %q, got:\n%s", want, plain)
+			t.Fatalf("expected project preview to contain %q, got:\n%s", want, plain)
 		}
 	}
 
-	// Project-level team.md exists -> preview and row scope show "team project".
+	if strings.Contains(plain, projKey) || strings.Contains(plain, "t-other") || len(m.previewHits) != 2 {
+		t.Fatalf("project preview exposed unrelated data or keys:\n%s", plain)
+	}
+	// Project-level team.md exists -> preview shows "Project team".
 	if err := os.WriteFile(projectTeamFile, []byte("---\nlead: lead\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	plain = stripANSI(m.Render(120, 30))
-	if !strings.Contains(plain, "team project") {
-		t.Fatalf("expected preview to show 'team project' when project team.md exists, got:\n%s", plain)
+	if !strings.Contains(plain, "Project team") {
+		t.Fatalf("expected preview to show 'Project team' when project team.md exists, got:\n%s", plain)
 	}
 }
 
-func TestManagerProjectsEmptyStateAndBounds(t *testing.T) {
-	empty := NewManagerModel(ManagerOptions{
-		Tasks:       sampleTasks(),
-		InitialTab:  TabProjects,
-		ProjectRoot: "/Users/dev/app",
-	})
+func TestManagerEmptyStateAndBounds(t *testing.T) {
+	empty := NewManagerModel(ManagerOptions{InitialFocus: FocusProject, InitialScope: ScopeAll})
 	plain := stripANSI(empty.Render(110, 28))
-	if !strings.Contains(plain, "No registered projects") || !strings.Contains(plain, "No projects yet") {
-		t.Fatalf("expected empty projects state, got:\n%s", plain)
+	if strings.Count(plain, "No tasks yet") != 1 || strings.Contains(plain, "↵ Open") || strings.Contains(plain, "Forget") {
+		t.Fatal(plain)
 	}
-	// Actions on an empty list are no-ops.
-	if res, done := empty.HandleEvent(Event{Kind: EventKey, Key: KeyEnter}); done {
-		t.Fatalf("Enter on empty projects should not exit, got %+v", res)
-	}
-	if res, done := empty.HandleEvent(keyRune('o')); done {
-		t.Fatalf("o on empty projects should not exit, got %+v", res)
-	}
-	if res, done := empty.HandleEvent(keyRune('f')); done || empty.projMode != projModeNormal {
-		t.Fatalf("f on empty projects should be a no-op, got %+v done=%v mode=%v", res, done, empty.projMode)
+	for _, ev := range []Event{{Key: KeyEnter}, keyRune('o'), keyRune('f'), keyRune('d'), keyRune('?')} {
+		if _, done := empty.HandleEvent(ev); done || empty.busy() {
+			t.Fatalf("empty action %v", ev)
+		}
 	}
 
-	// Render bounds for both tabs across widths/heights, including CJK names.
+	// Render bounds for both initial selections across widths/heights, including CJK names.
 	projects := append(sampleProjects(), config.ProjectRecord{
 		Key: "proj-cjk", Root: "/Users/dev/项目-very-long-project-name", Repos: []string{"后端服务", "前端页面"}, SessionLabel: "cjk",
 	})
-	for _, tab := range []ManagerTab{TabTasks, TabProjects} {
+	for _, tab := range []TreeFocus{FocusTask, FocusProject} {
 		m := NewManagerModel(ManagerOptions{
 			Tasks:        sampleTasks(),
 			Projects:     projects,
 			ProjectRoot:  "/Users/dev/app",
-			InitialTab:   tab,
+			InitialFocus: tab,
 			InitialScope: ScopeAll,
 		})
 		for _, dims := range [][2]int{{40, 12}, {64, 20}, {76, 22}, {100, 26}, {128, 32}} {
@@ -665,12 +711,12 @@ func TestManagerProjectsEmptyStateAndBounds(t *testing.T) {
 			out := m.Render(w, h)
 			lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 			if len(lines) > h {
-				t.Fatalf("tab %v dims %dx%d: produced %d lines (> %d)", tab, w, h, len(lines), h)
+				t.Fatalf("focus %v dims %dx%d: produced %d lines (> %d)", tab, w, h, len(lines), h)
 			}
 			for i, line := range lines {
 				dw := displayWidth(stripANSI(line))
 				if dw > w {
-					t.Fatalf("tab %v dims %dx%d line %d exceeds width (%d > %d): %q", tab, w, h, i+1, dw, w, stripANSI(line))
+					t.Fatalf("focus %v dims %dx%d line %d exceeds width (%d > %d): %q", tab, w, h, i+1, dw, w, stripANSI(line))
 				}
 			}
 		}
@@ -685,58 +731,51 @@ func TestManagerProjectsSelectionAndScroll(t *testing.T) {
 		})
 	}
 	m := NewManagerModel(ManagerOptions{
-		Projects:   projects,
-		InitialTab: TabProjects,
+		Projects:     projects,
+		InitialFocus: FocusProject, InitialScope: ScopeAll,
 	})
 	m.Render(110, 12)
-	if m.projectListRows < 1 {
-		t.Fatalf("expected positive project list rows, got %d", m.projectListRows)
+	if m.listRows < 1 {
+		t.Fatalf("expected positive project list rows, got %d", m.listRows)
 	}
 	// Navigate to the last project with End; scroll must follow.
 	m.HandleEvent(Event{Kind: EventKey, Key: KeyEnd})
-	if m.selectedProject != len(projects)-1 {
-		t.Fatalf("End should jump to last project, got %d", m.selectedProject)
+	if m.selected != len(projects)-1 {
+		t.Fatalf("End should jump to last project, got %d", m.selected)
 	}
-	if m.projectScroll == 0 {
+	if m.scroll == 0 {
 		t.Fatalf("expected scroll to advance for long list")
 	}
 	// Clicking a visible row selects the right underlying project.
 	m.Render(110, 12)
-	hit := m.projectRowHits[len(m.projectRowHits)-1]
+	hit := m.rows(true)[len(m.rows(true))-1]
 	m.HandleEvent(clickCenter(hit.box))
-	if m.selectedProject != hit.index {
-		t.Fatalf("clicking visible row should select index %d, got %d", hit.index, m.selectedProject)
+	if m.selected != hit.index {
+		t.Fatalf("clicking visible row should select index %d, got %d", hit.index, m.selected)
 	}
-	if m.selectedProjectRec().Key != hit.key {
-		t.Fatalf("selected project key %q, want %q", m.selectedProjectRec().Key, hit.key)
+	if m.selectedProjectRec().Key != hit.id.project.key {
+		t.Fatalf("selected project key %q, want %q", m.selectedProjectRec().Key, hit.id.project.key)
 	}
 	// Home jumps back to the top.
 	m.HandleEvent(Event{Kind: EventKey, Key: KeyHome})
-	if m.selectedProject != 0 || m.projectScroll != 0 {
-		t.Fatalf("Home should reset selection/scroll, selected=%d scroll=%d", m.selectedProject, m.projectScroll)
+	if m.selected != 0 || m.scroll != 0 {
+		t.Fatalf("Home should reset selection/scroll, selected=%d scroll=%d", m.selected, m.scroll)
 	}
 }
 
-func TestManagerTabSwitchClearsTaskInputMode(t *testing.T) {
-	m := NewManagerModel(ManagerOptions{
-		Tasks:        sampleTasks(),
-		Projects:     sampleProjects(),
-		ProjectRoot:  "/Users/dev/app",
-		InitialTab:   TabTasks,
-		InitialScope: ScopeClosed,
-	})
+func TestRenameOwnsTheWholeWindow(t *testing.T) {
+	m := NewManagerModel(managerFixture())
 	m.Render(110, 28)
-	m.HandleEvent(keyRune('r')) // rename mode
-	if m.mode != modeRename {
-		t.Fatalf("expected rename mode, got %v", m.mode)
+	old := rowFor(t, m, "proj-app")
+	m.HandleEvent(keyRune('r'))
+	m.Render(110, 28)
+	m.HandleEvent(clickCenter(old.box))
+	if m.mode != modeRename || len(m.rowHits) > 0 || m.selectedTask() == nil {
+		t.Fatal("project click escaped rename")
 	}
-	// Clicking the Projects tab still switches and cancels rename mode.
-	projHit := findTabHit(t, m.tabHits, TabProjects)
-	if _, done := m.HandleEvent(clickCenter(projHit.box)); done {
-		t.Fatalf("tab click should not exit")
-	}
-	if m.tab != TabProjects || m.mode != modeNormal {
-		t.Fatalf("expected Projects tab with normal mode, tab=%v mode=%v", m.tab, m.mode)
+	m.HandleEvent(Event{Key: KeyEsc})
+	if m.mode != modeNormal {
+		t.Fatal("rename was not cancelled")
 	}
 }
 
@@ -745,19 +784,18 @@ func TestManagerInitialStatusRendered(t *testing.T) {
 		Tasks:         sampleTasks(),
 		Projects:      sampleProjects(),
 		ProjectRoot:   "/Users/dev/app",
-		InitialTab:    TabTasks,
+		InitialFocus:  FocusTask,
 		InitialScope:  ScopeAll,
 		InitialStatus: "Resume failed: boom",
 	})
 	if plain := stripANSI(m.Render(110, 28)); !strings.Contains(plain, "Resume failed: boom") {
-		t.Fatalf("Tasks tab should show initial status, got:\n%s", plain)
+		t.Fatalf("Task selection should show initial status, got:\n%s", plain)
 	}
-	projHit := findTabHit(t, m.tabHits, TabProjects)
-	m.HandleEvent(clickCenter(projHit.box))
-	if m.tab != TabProjects {
-		t.Fatalf("expected TabProjects after click, got %v", m.tab)
+	m.HandleEvent(keyRune('p'))
+	if m.selectedProjectRec() == nil {
+		t.Fatal("parent not selected")
 	}
 	if plain := stripANSI(m.Render(110, 28)); !strings.Contains(plain, "Resume failed: boom") {
-		t.Fatalf("Projects tab should keep initial status visible, got:\n%s", plain)
+		t.Fatalf("Project selection should keep initial status visible, got:\n%s", plain)
 	}
 }

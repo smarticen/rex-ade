@@ -1,166 +1,89 @@
 # rex-ade
 
-[简体中文](README.zh-CN.md) · [Usage Guide](docs/usage.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT](LICENSE)
+[简体中文](README.zh-CN.md) · [Usage](docs/usage.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT](LICENSE)
 
-Run a dynamic team of local coding agents in one [Rex](https://www.superlogical.com/rex/docs) tab. Each project shares a **project-level `team.md`** by default so new task tabs reuse your team immediately; before one is authored, tabs start as a clean group chat with the default lead agent (`@lead`, preferring `codex`), and you can create an isolated **session-level `team.md`** override whenever a specific task needs its own team.
+Coordinate local coding agents in one [Rex](https://www.superlogical.com/rex/docs) tab. Follow the workflow on the left, work with the lead in the center and bring in teammates on the right. Press `Ctrl+A` then `A` to choose a project or task in Rex’s native picker.
+
+**No hooks or background daemon.** The plugin registers actions and shortcuts. The sender checks the destination pane in the foreground. When the command exits, retries stop. Task Explorer and the board refresh only while open.
 
 > [!WARNING]
-> Default lead permissions request full access. Codex runs without a sandbox or approval prompts. Claude Code and Antigravity skip permission checks. Even reviewers can modify files unless restricted. Use trusted projects or [configure restricted permissions](docs/usage.md) before starting.
+> The default Codex and Claude leads use `full`, which can bypass approvals or sandboxing. Use trusted projects. `readonly: true` describes a review role. The `permission` setting determines the CLI flags. See [permissions and workspaces](docs/usage.md#权限与工作目录).
 
-## One-command install
+## Install this checkout
 
-Install the binary, embedded skill, Rex Lua plugin, status hook, `PATH` entry, and `rex config reload` in a single step:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/smarticen/rex-ade/main/install.sh | sh
-```
-
-The installer downloads a verified prebuilt release when available (or automatically falls back to building from source if Go 1.19+ is installed). For private forks or local checkouts:
+Use Rex, Go 1.27.5 and a local agent CLI that accepts startup instructions. The built-in lead choices are Codex, Claude Code and Pi. Sign in to the CLI before launching a team.
 
 ```sh
-# From a local clone
-./install.sh
-
-# Or via Go directly (binary is self-contained and bootstraps runtime assets automatically)
-go install github.com/smarticen/rex-ade/cmd/rex-ade@latest
-rex-ade setup
+./install.sh --from-source --no-path
+~/.local/bin/rex-ade doctor
 ```
 
-To uninstall later:
+The installer builds this checkout, installs the binary in `~/.local/bin`, deploys the skill and plugin, adds the Rex import if needed and attempts a config reload. `--no-path` leaves your shell profile untouched. Omit that option to add the directory to `PATH` if needed, or use the absolute path.
+
+For a local build, run `make build` and use `bin/rex-ade`. If you already have the new binary, run `rex-ade setup` to refresh the plugin and skill.
+
+## Start a task
+
+Run this command in a fresh Rex tab in your project directory.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/smarticen/rex-ade/main/install.sh | sh -s -- --uninstall
+rex-ade start --name search
 ```
 
-## Quick start
+With no team file, this opens `@lead` and the `workflow` sidebar. New tasks reuse the project team when it exists. You can start working immediately or ask the lead to form a team.
 
-Open a Rex tab inside your project directory (single-repo or multi-repo workspace) and run:
+> Implement search suggestions. Have a developer handle the API and keyboard navigation. Ask a reviewer to check empty results and concurrent requests. Run the tests and summarize the results.
 
-```sh
-rex-ade start
-```
+The launcher shell closes after the new panes have been verified and saved. Use `--keep-shell` to leave it open.
 
-Your tab is laid out automatically:
-
-- **Leftmost narrow sidebar (`workflow`)**: live `rex-ade board` view (default `16%` width) showing project repositories & branches, **only the active members currently in this tab**, active collaboration routes, and recent messages. If a project-level `team.md` exists, its workflow is shown immediately; otherwise it starts with `@lead` and `(no team.md yet)` and updates live once authored (automatically preferring any session-level override).
-- **Main center pane (`@lead` or your configured lead)**: uses the lead from project-level `team.md` when present (or defaults to `@lead`, preferring `codex`) equipped with the embedded `SKILL.md`. Handles simple requests directly, reuses or updates the project team by default, or creates a session-only override when explicitly asked. The original launcher shell pane closes automatically on success (pass `--keep-shell` to keep it on the right).
-- **Right column (spawned teammates)**: peers spawned by the lead open to the right of the lead pane, forming `[ workflow | lead (center) | teammates ]` while keeping the sidebar narrow.
-
-Optional flags:
-
-```sh
-rex-ade start @api_dev                           # Reuse project-level team.md and pre-spawn roles
-rex-ade start --team /path/to/team.md @api_dev   # Override this tab with an explicit team.md file
-rex-ade start --name auth-fix                    # Give this task a friendly name for resume & task management
-rex-ade start --board-ratio 18                   # Adjust leftmost workflow sidebar width (10..45%, default 16)
-rex-ade start --keep-shell                       # Keep the original launcher shell pane on the right
-rex-ade start --no-board                         # Skip opening the leftmost workflow sidebar
-```
-
-Closed a tab by accident and want to pick up where you left off?
-
-```sh
-rex-ade manage                      # Centered floating project & task manager (click/keys: resume, rename, archive, delete, open project)
-rex-ade resume                      # Floating manager on closed tasks (falls back to the in-terminal picker outside Rex)
-rex-ade resume auth-fix             # Restore layout and reattach agent chat sessions by name/ID
-rex-ade tasks                       # Floating manager in interactive Rex terminals; a table with --json or --table
-rex-ade task show auth-fix          # Inspect layout snapshot and bound agent session IDs
-rex-ade task rename auth-fix v2     # Rename a task
-rex-ade task archive auth-fix       # Archive a finished task
-rex-ade task delete auth-fix        # Remove a task record
-```
-
-### Shortcuts and the floating manager
-
-The Rex plugin registers these default shortcuts (override any entry, or pass `keybindings = false` to keep Command Palette only):
-
-| Shortcut | Action |
+| Goal | Command |
 | --- | --- |
-| `ctrl+a>a` | ADE: Manage Projects & Tasks — centered floating manager |
-| `ctrl+a>l` | ADE: Tasks — floating manager, Tasks tab |
-| `ctrl+a>r` | ADE: Resume Task — floating manager, closed tasks |
-| `ctrl+a>p` | ADE: Open Project — open or focus this project's session |
-| `ctrl+a>e` | ADE: Edit Team — edit `team.md` in a new tab |
-| `ctrl+a>s` | ADE: Status — teammate and program status in a new tab |
-| `ctrl+a>w` | ADE: Team Workflow — live workflow board in a new tab |
+| Start two configured teammates | `rex-ade start --name search @api @reviewer` |
+| Choose a team for this task | `rex-ade start --team ./team.md @api` |
+| Resize or omit the sidebar | `rex-ade start --board-ratio 20` or `rex-ade start --no-board` |
+| Open Task Explorer | `rex-ade manage` |
+| Inspect tasks and linked sessions | `rex-ade tasks --table` and `rex-ade task show search` |
+| Resume by name or ID | `rex-ade resume search` |
+| Restore a layout with new chats | `rex-ade resume search --new-tab --fresh` |
 
-```lua
--- ~/.config/rex/init.lua
-require("plugins.rex-ade").setup({
-  keybindings = { manage = "ctrl+b>a" }, -- override one shortcut
-})
--- or: require("plugins.rex-ade").setup({ keybindings = false })
+## Navigate Rex
+
+Search for `ADE` in the command palette, or release `Ctrl+A` and press one of these keys.
+
+| Key | Rex action | What it does |
+| --- | --- | --- |
+| `A` | Projects & Tasks | Choose a project to start a task, or a task to focus, resume, rename or reveal |
+| `K` | Quick Switch | Jump straight to a member, project or task |
+| `R` | Resume Task | Find and restore a closed task |
+| `S` | Team Status | Check the current tab’s members and focus a pane |
+| `L` | Open Task Explorer | Browse the collapsible project tree and preview pane layouts |
+| `W` | Workflow | See the current workflow in a new tab |
+| `P` | Open Current Project | Open the project session for this directory |
+| `E` | Edit Team | Edit the effective team file |
+
+The native list groups **tasks under projects**, starting with the current directory. Cancelling a prompt leaves the selection untouched. Choose `Show in Task Explorer` to open the same row in a floating layer. When the native UI is unavailable, project and task actions open the layer and team status opens in a tab.
+
+![Rex Task Explorer with a project tree and the layout of a task on restore](docs/assets/manager.png)
+
+In Task Explorer, select a saved project and press `n` to create a task. Click the triangle or press `Space` to fold a project. Press `z` to fold or expand all, `/` to search and `s` to filter. Use `→` to enter a project or inspect a task, `←` to go back and `?` for actions. Enter or a double-click runs the default action. On the board, click a teammate or use `j` / `k` and Enter to focus. Press `m` to open Task Explorer.
+
+Active tasks focus in place. Restoring a closed task opens a new tab with its lead and the teammates that were still open. Each pane resumes a uniquely identified conversation where possible. A pane with no usable match starts fresh.
+
+## Team and delivery
+
+```sh
+rex-ade team path
+rex-ade team member set @api --harness codex --model default --permission native --role "API"
+rex-ade team validate
+rex-ade spawn @api
+rex-ade send @api "Check empty search results and report test coverage" --expect-reply
+rex-ade chat
 ```
 
-`rex-ade manage` opens a centered floating pane in the current Rex window (`session.new_layer`) running the interactive manager. Switch between **Tasks** and **Projects** tabs, search and preview, then click rows or footer buttons (Tasks: `r`/`a`/`d` rename/archive/delete; Projects: `o`/Enter open, `f` forget). Running `rex-ade manage` outside Rex falls back to the same TUI in the current terminal. `rex-ade tasks` and plain `rex-ade resume` reuse the floating manager when run interactively inside a Rex terminal; `rex-ade tasks --json` / `--table` keep the plain table output and `rex-ade resume --table` keeps the inline picker.
+Teams live under `~/.config/rex-ade/teams/` by default. Use `--scope session` for a task-specific override. Tasks keep separate chat and pane identities. Teammates share files unless assigned independent Git worktrees.
 
-Tasks resumed from the floating manager always open in a new tab of the project session. Explicit `rex-ade resume [task]` (or the inline picker via `--table`) restores in-place if run in an empty Rex tab (or opens a new tab in the project session if run from a busy tab or outside Rex; override with `--here` / `--new-tab`), restores only panes that were still alive before tab close (pass `--all-panes` to include previously closed panes), and automatically reattaches native chat sessions for Claude Code (`--session-id`/`--resume`), Codex (`codex resume`), Pi (`--session`), OpenCode (`-s`), and Antigravity (`--resume`). If a pane has no persisted conversation yet, it falls back cleanly to a fresh launch.
+In a managed member pane, `status`, `history` and `inbox` show the current task. Add `--all` to see every task. Outside a managed pane the default is global.
 
-Then describe what you want—either a simple request, an explicit team request, or a complex task where `@lead` designs the team itself:
+`send`, `reply` and `say` have a 90-second foreground retry budget. Use `--wait 0` for one attempt. `queued` means input is still pending. `submitted` means the terminal received the submission. Run `rex-ade watch 10m` to retry pending queues in the foreground. Check the destination pane before resolving any `uncertain` message.
 
-> Build a cross-repo checkout cancellation feature. Create a team with a backend dev in `backend/`, a frontend dev in `frontend/`, and a read-only reviewer, then have them coordinate API edge cases and verify tests.
-
-Keep the panes open to follow up with the same team in the next round.
-
-## Layered team workflow (`team.md`: project default + session override)
-
-`team.md` lives outside your Git repositories under `~/.config/rex-ade/teams/` with two layers:
-
-- **Project-level (default)**: `~/.config/rex-ade/teams/<project>.md` (`$REX_ADE_PROJECT_TEAM_FILE`) — shared and reused automatically whenever you open a new task tab in this project.
-- **Session/task-level (override)**: `~/.config/rex-ade/teams/<project>--<task>.md` (`$REX_ADE_TASK_TEAM_FILE`) — created only when you explicitly ask for a separate team for the current task (or pass `--team FILE` / `--scope session`).
-- **Priority**: if a session-level `team.md` exists, reading, spawning, board display, and `rex-ade team ...` edits use the session-level file; otherwise they use the project-level file. When neither exists, edits default to the project-level file unless `--scope session` is specified.
-- Inspect, edit, validate, or roll back with `rex-ade team path`, `rex-ade team edit`, `rex-ade team validate`, `rex-ade team member set|rm`, `rex-ade team history`, and `rex-ade team undo` (add `--scope project|session` or `--file <path>` to target a specific layer).
-
-Example `team.md`:
-
-```yaml
----
-version: 1
-layout:
-  mode: sidebar
-  max_panes: 3
-  default_worktree: false
-  board_ratio: 16          # set board: false to disable the workflow pane when an existing team.md is active
-lead: lead
-members:
-  lead:
-    harness: codex
-    model: default
-    reasoning: high
-    permission: full
-    lifecycle: teammate
-    role: Task lead & coordinator
-  api_dev:
-    harness: claude
-    model: default
-    reasoning: medium
-    permission: full
-    lifecycle: teammate
-    repo: backend          # optional sub-repo in multi-repo workspaces
-    role: Implementation & tests
-  reviewer:
-    harness: codex
-    model: default
-    reasoning: xhigh
-    permission: full
-    lifecycle: teammate
-    readonly: true
-    role: Review & edge-case audit
-workflow:
-  - "user -> lead: requirements & delivery"
-  - "lead -> api_dev: assign & scope"
-  - "api_dev <-> reviewer: discuss & review"
-  - "reviewer -> lead: review verdict"
----
-```
-
-The `workflow:` list supports arrow syntax (`->`, `<->`, `→`, `↔` with optional `: label` or `| label`) as well as structured entries (`from`, `to`, `label`/`via`/`note`, `bidirectional`/`mode`). When `workflow:` is omitted inside an authored `team.md`, `rex-ade board` synthesizes direct edges from `lead` to each member.
-
-## How collaboration works
-
-- **One tab, one team**: teammates message peers directly with `@role` or broadcast updates with `rex-ade say`.
-- **On-demand panes**: inviting the same role reuses its persistent pane in the current tab.
-- **Zero daemon, zero MCP**: coordinates via CLI commands, startup instructions, and the embedded [Skill](skill/SKILL.md) without touching global agent configuration.
-- **Shared working directory by default**: assign file ownership or configure isolated Git worktrees per task/member (see [Usage Guide](docs/usage.md)).
-
-Command palette actions, restricted permissions, message recovery, and architecture details are documented in the [Usage Guide](docs/usage.md) and [Architecture](docs/architecture.md) (currently in Chinese). Read [SECURITY.md](SECURITY.md) before reporting issues.
+See the [usage guide](docs/usage.md) for installation options, team files, delivery and upgrade notes, and [contributing](CONTRIBUTING.md) for isolated verification.

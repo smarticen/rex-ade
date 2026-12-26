@@ -1,14 +1,18 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	rexade "github.com/smarticen/rex-ade"
+	"github.com/smarticen/rex-ade/internal/atomicfile"
 	"github.com/smarticen/rex-ade/internal/config"
+	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/terminal"
 )
 
 const (
@@ -25,11 +29,11 @@ type SetupOptions struct {
 // SetupResult reports paths written and actions taken by setup.
 type SetupResult struct {
 	SkillFile      string
-	StatusHookFile string
 	PluginDir      string
 	RexInitFile    string
 	RexInitUpdated bool
 	RexReloaded    bool
+	ReloadErr      error
 }
 
 func defaultRexConfigDir() (string, error) {
@@ -43,34 +47,14 @@ func defaultRexConfigDir() (string, error) {
 	return filepath.Join(home, ".config", "rex"), nil
 }
 
-// ensureRuntimeAssets writes SKILL.md and status_hook.lua into paths.ConfigDir if absent,
-// allowing standalone binaries to run without a separate install step.
+// ensureRuntimeAssets bootstraps standalone binaries without replacing an edited Skill.
 func ensureRuntimeAssets(paths config.Paths) error {
-	if err := os.MkdirAll(paths.ConfigDir, 0o755); err != nil {
+	data, err := rexade.Assets.ReadFile("skill/SKILL.md")
+	if err != nil {
 		return err
 	}
-	targets := []struct {
-		src string
-		dst string
-	}{
-		{src: "skill/SKILL.md", dst: paths.SkillFile},
-		{src: "lua/status_hook.lua", dst: filepath.Join(paths.ConfigDir, "status_hook.lua")},
-	}
-	for _, t := range targets {
-		if _, err := os.Stat(t.dst); err == nil {
-			continue
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-		data, err := rexade.Assets.ReadFile(t.src)
-		if err != nil {
-			return fmt.Errorf("read embedded %s: %w", t.src, err)
-		}
-		if err := os.WriteFile(t.dst, data, 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = atomicfile.Create(paths.SkillFile, data)
+	return err
 }
 
 func writeEmbeddedFile(src, dst string) error {
@@ -78,14 +62,7 @@ func writeEmbeddedFile(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("read embedded %s: %w", src, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dst)
+	return atomicfile.Replace(dst, data)
 }
 
 func runSetup(paths config.Paths, opts SetupOptions) (SetupResult, error) {
@@ -98,19 +75,20 @@ func runSetup(paths config.Paths, opts SetupOptions) (SetupResult, error) {
 		}
 	}
 	res := SetupResult{
-		SkillFile:      paths.SkillFile,
-		StatusHookFile: filepath.Join(paths.ConfigDir, "status_hook.lua"),
-		PluginDir:      filepath.Join(rexDir, "plugins", "rex-ade"),
-		RexInitFile:    filepath.Join(rexDir, "init.lua"),
+		SkillFile:   paths.SkillFile,
+		PluginDir:   filepath.Join(rexDir, "plugins", "rex-ade"),
+		RexInitFile: filepath.Join(rexDir, "init.lua"),
 	}
 
+	unlock, err := state.LockOperation(paths.ConfigDir, "setup")
+	if err != nil {
+		return res, err
+	}
+	defer unlock()
 	if err := writeEmbeddedFile("skill/SKILL.md", res.SkillFile); err != nil {
 		return res, err
 	}
-	if err := writeEmbeddedFile("lua/status_hook.lua", res.StatusHookFile); err != nil {
-		return res, err
-	}
-	for _, rel := range []string{"init.lua", "lua/actions.lua", "lua/status_hook.lua"} {
+	for _, rel := range []string{"lua/switcher.lua", "lua/actions.lua", "init.lua"} {
 		if err := writeEmbeddedFile(rel, filepath.Join(res.PluginDir, filepath.FromSlash(rel))); err != nil {
 			return res, err
 		}
@@ -122,43 +100,95 @@ func runSetup(paths config.Paths, opts SetupOptions) (SetupResult, error) {
 			return res, err
 		}
 		res.RexInitUpdated = updated
-		if _, err := exec.LookPath("rex"); err == nil {
-			if err := exec.Command("rex", "config", "reload").Run(); err == nil {
-				res.RexReloaded = true
-			}
+		if opts.RexConfigDir == "" {
+			res.ReloadErr = rex.NewCLIClient().ReloadConfig()
+			res.RexReloaded = res.ReloadErr == nil
 		}
 	}
 	return res, nil
 }
 
 func ensureRexInitRequire(initPath string) (bool, error) {
-	if err := os.MkdirAll(filepath.Dir(initPath), 0o755); err != nil {
-		return false, err
-	}
 	existing, err := os.ReadFile(initPath)
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
 	content := string(existing)
-	if strings.Contains(content, "plugins.rex-ade") {
-		return false, nil
+	insert, err := pluginInsertion(content)
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", initPath, err)
 	}
-	var sb strings.Builder
-	if len(content) > 0 {
-		sb.WriteString(content)
-		if !strings.HasSuffix(content, "\n") {
-			sb.WriteByte('\n')
+	if insert < 0 {
+		return false, nil // preserve custom setup
+	}
+	eol := "\n"
+	if strings.Contains(content, "\r\n") {
+		eol = "\r\n"
+	}
+	prefix := content[:insert]
+	if prefix != "" {
+		if !strings.HasSuffix(prefix, "\n") {
+			prefix += eol
 		}
-		sb.WriteByte('\n')
+		prefix += eol
 	}
-	sb.WriteString(rexRequireMarker + "\n")
-	sb.WriteString(rexRequireLine + "\n")
-	tmp := initPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(sb.String()), 0o644); err != nil {
-		return false, err
-	}
-	if err := os.Rename(tmp, initPath); err != nil {
+	updated := prefix + rexRequireMarker + eol + rexRequireLine + eol + content[insert:]
+	if err := atomicfile.Replace(initPath, []byte(updated)); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func cmdSetup(paths config.Paths, args []string) {
+	fs := flag.NewFlagSet("setup", flag.ExitOnError)
+	rexConfigDir := fs.String("rex-config-dir", "", "Rex config directory (defaults to ~/.config/rex)")
+	noRexConfig := fs.Bool("no-rex-config", false, "do not modify Rex init.lua or reload Rex")
+	parseFlags(fs, args)
+	if fs.NArg() != 0 {
+		fatal(fmt.Errorf("unexpected setup argument %q", fs.Arg(0)))
+	}
+
+	res, err := runSetup(paths, SetupOptions{
+		RexConfigDir: *rexConfigDir,
+		NoRexConfig:  *noRexConfig,
+	})
+	if err != nil {
+		fatal(err)
+	}
+	if c := tty(os.Stdout); c != nil {
+		c.heading("Installed", "")
+		c.field("Skill", res.SkillFile)
+		c.field("Plugin", res.PluginDir)
+		if !*noRexConfig {
+			label := "Unchanged"
+			if res.RexInitUpdated {
+				label = "Updated"
+			}
+			c.field(label, res.RexInitFile)
+			if res.RexReloaded {
+				c.notice(terminal.Good, "Reloaded", "Rex configuration")
+			}
+		}
+	} else {
+		fmt.Printf("Installed SKILL.md     : %s\n", res.SkillFile)
+		fmt.Printf("Installed Rex plugin   : %s\n", res.PluginDir)
+		if !*noRexConfig {
+			if res.RexInitUpdated {
+				fmt.Printf("Updated Rex init.lua   : %s\n", res.RexInitFile)
+			} else {
+				fmt.Printf("Rex init.lua unchanged : %s (already configured)\n", res.RexInitFile)
+			}
+			if res.RexReloaded {
+				fmt.Println("Reloaded Rex config.")
+			}
+		}
+	}
+	if res.ReloadErr != nil {
+		if c := tty(os.Stderr); c != nil {
+			c.notice(terminal.Warn, "Rex reload failed", res.ReloadErr.Error())
+			c.field("Retry", "rex config reload")
+		} else {
+			fmt.Fprintf(os.Stderr, "Rex config reload failed (%s). Retry with rex config reload.\n", terminal.PlainText(res.ReloadErr.Error()))
+		}
+	}
 }

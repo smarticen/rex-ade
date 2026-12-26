@@ -6,15 +6,17 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
-	"github.com/smarticen/rex-ade/internal/layout"
 	"github.com/smarticen/rex-ade/internal/mailbox"
 	"github.com/smarticen/rex-ade/internal/rex"
 	"github.com/smarticen/rex-ade/internal/state"
+	"github.com/smarticen/rex-ade/internal/terminal"
 )
 
 func parseFlags(flags *flag.FlagSet, args []string) {
+	if c := tty(flags.Output()); c != nil {
+		flags.Usage = func() { c.flagHelp(flags) }
+	}
 	var options, positionals []string
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
@@ -45,159 +47,104 @@ func parseFlags(flags *flag.FlagSet, args []string) {
 		fatal(err)
 	}
 }
-func closeTask(scheduler *layout.Scheduler, query string) error {
-	registry, err := state.Open(scheduler.Paths.StateDir)
-	if err != nil {
-		return err
-	}
-	defer registry.Close()
-	window := query
-	var task *state.Task
-	if t, findErr := registry.FindTask(query); findErr == nil && t != nil && t.WindowID != "" {
-		task = t
-		window = t.WindowID
-	}
-	var session string
-	for _, agent := range registry.Agents {
-		if agent.Window == window && agent.Lead && !agent.Released {
-			if agent.Manual {
-				return fmt.Errorf("close manually created tabs in Rex")
-			}
-			session = agent.Session
-		}
-	}
-	if session == "" || window == "" {
-		return fmt.Errorf("unmanaged task")
-	}
-	blocks, err := scheduler.Client.ListBlocks(session, window)
-	if err != nil {
-		return err
-	}
-	if len(blocks) == 0 {
-		return fmt.Errorf("empty task")
-	}
-	for _, block := range blocks {
-		agent := registry.Agents[block.ID]
-		if !agent.Matches(block) || agent.Window != window || agent.Session != session || registry.Pending(block.ID) != nil || agent.Awaiting {
-			return fmt.Errorf("unmanaged pane or pending message in %s", block.ID)
-		}
-	}
-	if err := scheduler.Client.CloseWindow(window); err != nil {
-		return err
-	}
-	now := time.Now().UTC()
-	for _, agent := range registry.Agents {
-		if agent.Window == window && agent.Session == session {
-			agent.Released = true
-		}
-	}
-	if task == nil {
-		task = registry.FindTaskByWindow(session, window)
-	}
-	if task != nil {
-		task.Status = state.TaskStatusClosed
-		task.ClosedAt = now
-		task.UpdatedAt = now
-	}
-	return registry.Save()
-}
-func manage(manager *mailbox.Manager, command string, args []string) error {
-	registry, err := state.Open(manager.Paths.StateDir)
-	if err != nil {
-		return err
-	}
-	defer registry.Close()
-	encoder := json.NewEncoder(os.Stdout)
+
+func manage(m *mailbox.Manager, command string, args []string) error {
+	enc := json.NewEncoder(os.Stdout)
+	block := os.Getenv("REX_BLOCK")
 	switch command {
-	case "history":
-		return encoder.Encode(registry.Results)
-	case "inbox":
-		for _, message := range registry.Messages {
-			if message.Status == "queued" || message.Status == "uncertain" {
-				if err := encoder.Encode(message); err != nil {
-					return err
-				}
+	case "history", "inbox":
+		if len(args) != 0 {
+			if len(args) != 1 || args[0] != "--all" {
+				return fmt.Errorf("usage: rex-ade %s [--all]", command)
 			}
+			block = ""
 		}
-		return nil
+		reg, err := state.Snapshot(m.Paths.StateDir)
+		if err != nil {
+			return err
+		}
+		return writeActivity(enc, reg, block, command)
 	case "resolve":
-		if len(args) != 2 || (args[1] != "submitted" && args[1] != "cancelled") {
+		if len(args) != 2 {
 			return fmt.Errorf("resolve <id> submitted|cancelled")
 		}
-		for index := range registry.Messages {
-			message := &registry.Messages[index]
-			if message.ID == args[0] && (message.Status == "uncertain" || (message.Status == "queued" && args[1] == "cancelled")) {
-				message.Status = args[1]
-				if args[1] == "submitted" {
-					registry.Agents[message.ToBlock].Awaiting = true
-				}
-				return registry.Save()
-			}
-		}
-		return fmt.Errorf("no matching pending message")
-	}
-	id := os.Getenv("REX_BLOCK")
-	agent := registry.Agents[id]
-	if agent == nil {
-		return fmt.Errorf("run inside a managed pane")
-	}
-	if agent.Released || agent.Block != id {
-		return fmt.Errorf("inactive pane")
-	}
-	if command == "receive" {
-		message := registry.Pending(id)
-		if message == nil {
-			return nil
-		}
-		if message.Status != "queued" {
-			return fmt.Errorf("uncertain message %s", message.ID)
-		}
-		if err := encoder.Encode(message); err != nil {
+		if err := m.Resolve(args[0], args[1]); err != nil {
 			return err
 		}
-		message.Status = "submitted"
-	} else if command != "ready" {
-		phase := map[string]string{"accept": "accepted", "progress": "working", "blocked": "blocked", "complete": "completed", "fail": "failed"}[command]
-		if err := registry.FinishTurn(agent, phase, strings.TrimSpace(strings.Join(args, " "))); err != nil {
+		if c := tty(os.Stdout); c != nil {
+			c.notice(stateInk(args[1]), args[1], args[0])
+		}
+		return nil
+	case "receive":
+		msg, err := m.Receive(block)
+		if err != nil || msg.ID == "" {
 			return err
 		}
+		return enc.Encode(msg)
 	}
-	agent.Awaiting = false
-	return registry.Save()
+	phase := map[string]string{"accept": "accepted", "progress": "working", "blocked": "blocked", "complete": "completed", "fail": "failed", "ready": "ready"}[command]
+	if err := m.FinishTurn(block, phase, strings.Join(args, " ")); err != nil {
+		return err
+	}
+	if c := tty(os.Stdout); c != nil {
+		if phase == "ready" {
+			c.notice(terminal.Good, "Acknowledged", block)
+		} else {
+			c.notice(stateInk(phase), phase, block)
+		}
+	}
+	return nil
 }
+
 func cmdStatus(manager *mailbox.Manager, args []string) {
 	flags := flag.NewFlagSet("status", flag.ExitOnError)
 	asJSON := flags.Bool("json", false, "JSON")
+	all := flags.Bool("all", false, "include all tasks")
+	details := flags.Bool("details", false, "show Rex state, phase and pane IDs in the terminal")
 	session := flags.String("session", "", "session ID")
+	window := flags.String("window", "", "window ID")
+	source := flags.String("block", "", "source Rex pane")
 	parseFlags(flags, args)
-	registry, err := state.Open(manager.Paths.StateDir)
+	if flags.NArg() > 0 {
+		fatal(fmt.Errorf("unexpected %s argument %q", flags.Name(), flags.Arg(0)))
+	}
+	explicit := *source != "" || *session != "" || *window != ""
+	if *all && explicit {
+		fatal(fmt.Errorf("cannot combine --all with --block, --session or --window"))
+	}
+	if *source != "" {
+		cur, err := rex.Inspect(manager.Client, *source)
+		if err != nil {
+			fatal(err)
+		}
+		if (*session != "" && *session != cur.SessionID) || (*window != "" && *window != cur.WindowID) {
+			fatal(fmt.Errorf("Rex pane changed tabs"))
+		}
+		*session, *window = cur.SessionID, cur.WindowID
+	}
+	registry, err := state.Snapshot(manager.Paths.StateDir)
 	if err != nil {
 		fatal(err)
 	}
-	registry.Close()
-	type row struct {
-		*state.Agent
-		Status  rex.ProgramStatus
-		Pending bool
+	var member *state.Agent
+	if *source != "" {
+		member = currentMember(registry, *source)
+	} else if !*all && !explicit {
+		member = currentMember(registry, os.Getenv("REX_BLOCK"))
 	}
-	rows := []row{}
-	for _, agent := range registry.Agents {
-		if agent.Released || (*session != "" && agent.Session != *session) {
-			continue
-		}
-		block, err := manager.Client.GetBlock(agent.Block)
-		status := rex.ProgramStatus("unavailable")
-		if err == nil && agent.Matches(block) {
-			status = block.ProgramStatus
-		}
-		rows = append(rows, row{agent, status, registry.Pending(agent.Block) != nil})
-	}
+	rows := collectStatus(manager.Client, registry, member, *session, *window)
 	if *asJSON {
-		json.NewEncoder(os.Stdout).Encode(rows)
+		if err := json.NewEncoder(os.Stdout).Encode(rows); err != nil {
+			fatal(err)
+		}
+		return
+	}
+	if c := tty(os.Stdout); c != nil {
+		c.status(rows, registry, *details)
 		return
 	}
 	fmt.Println("TASK  AGENT  BLOCK  PHASE  REX  PENDING  RESULT")
 	for _, item := range rows {
-		fmt.Printf("%s  %s  %s  %s  %s  %t  %s\n", item.Task, item.Alias, item.Block, item.Phase, item.Status, item.Pending, item.Result)
+		fmt.Printf("%s  %s  %s  %s  %s  %t  %s\n", terminal.Clean(item.Task), terminal.Clean(item.Alias), terminal.Clean(item.Block), terminal.Clean(item.Phase), terminal.Clean(string(item.Status)), item.Pending, terminal.Clean(item.Result))
 	}
 }

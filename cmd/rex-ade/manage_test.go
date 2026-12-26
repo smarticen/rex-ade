@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/smarticen/rex-ade/internal/rex"
 	"github.com/smarticen/rex-ade/internal/state"
 	"github.com/smarticen/rex-ade/internal/team"
+	"github.com/smarticen/rex-ade/internal/tui"
 )
 
 func TestInterleavedOptions(testingContext *testing.T) {
@@ -31,7 +34,7 @@ func TestRejectUnmanagedWindow(testingContext *testing.T) {
 	session, _ := client.CreateSession("user", root)
 	window, _, _ := client.CreateWindow(session.ID, "task:user", root, nil, nil)
 	scheduler := layout.Scheduler{Client: client, Paths: config.NewPaths(root, root)}
-	if closeTask(&scheduler, window.ID) == nil || len(client.Blocks) != 1 {
+	if scheduler.CloseTask(window.ID) == nil || len(client.Blocks) != 1 {
 		testingContext.Fatal("ordinary window closed")
 	}
 }
@@ -66,7 +69,7 @@ func TestCloseTaskByNameUpdatesTaskStatus(t *testing.T) {
 	reg.Close()
 
 	sched := &layout.Scheduler{Client: client, Paths: paths}
-	if err := closeTask(sched, "auth-feature"); err != nil {
+	if err := sched.CloseTask("auth-feature"); err != nil {
 		t.Fatalf("closeTask by name failed: %v", err)
 	}
 	if _, exists := client.Windows[win.ID]; exists {
@@ -84,9 +87,10 @@ func TestCloseTaskByNameUpdatesTaskStatus(t *testing.T) {
 
 func TestFilterResumableTasks(t *testing.T) {
 	tasks := []*state.Task{
-		{ID: "t1", Name: "auth", Root: "/projA", Status: state.TaskStatusClosed, Panes: []state.TaskPane{{Alias: "@a", AgentSessionID: "s1"}}},
-		{ID: "t2", Name: "ui", Root: "/projB", Status: state.TaskStatusClosed, Panes: []state.TaskPane{{Alias: "@b"}}},
+		{ID: "t1", Name: "auth", Root: "/projA", Status: state.TaskStatusClosed, Panes: []state.TaskPane{{Alias: "@a", Lead: true, AgentSessionID: "s1"}}},
+		{ID: "t2", Name: "ui", Root: "/projB", Status: state.TaskStatusClosed, Panes: []state.TaskPane{{Alias: "@b", Lead: true, Closed: true}}},
 		{ID: "t3", Name: "active-one", Root: "/projA", Status: state.TaskStatusActive},
+		{ID: "no-lead", Root: "/projA", Status: state.TaskStatusClosed, Panes: []state.TaskPane{{Alias: "@worker"}}},
 	}
 	onlyA := filterResumableTasks(tasks, "/projA", false)
 	if len(onlyA) != 1 || onlyA[0].ID != "t1" {
@@ -95,6 +99,25 @@ func TestFilterResumableTasks(t *testing.T) {
 	all := filterResumableTasks(tasks, "/projA", true)
 	if len(all) != 2 {
 		t.Fatalf("filterResumableTasks(all) = %+v", all)
+	}
+}
+
+func TestResumeCandidatesReflectRequestedPanesAndSessions(t *testing.T) {
+	tasks := []*state.Task{{ID: "task", Root: "/demo", Status: state.TaskStatusClosed,
+		Panes: []state.TaskPane{{Lead: true, Alias: "@lead", AgentSessionID: "lead"}, {Alias: "@dev", Closed: true, AgentSessionID: "dev"}}}}
+	for _, tc := range []struct {
+		restore tui.RestoreOptions
+		want    string
+	}{
+		{tui.RestoreOptions{}, "1 1/1"},
+		{tui.RestoreOptions{AllPanes: true}, "2 2/2"},
+		{tui.RestoreOptions{AllPanes: true, Fresh: true}, "2 fresh"},
+	} {
+		var table bytes.Buffer
+		writeTaskTable(&table, tasks, tc.restore)
+		if got := strings.Join(strings.Fields(table.String()), " "); !strings.Contains(got, "task closed demo "+tc.want+" -") {
+			t.Fatalf("%+v: %s", tc.restore, got)
+		}
 	}
 }
 
@@ -312,5 +335,16 @@ func TestFilterTaskListDefaultsAndFlags(t *testing.T) {
 	gotArchivedOnly := filterTaskList(tasks, "/projA", false, false, "archived")
 	if len(gotArchivedOnly) != 1 || gotArchivedOnly[0].ID != "b-arch" {
 		t.Fatalf("--status archived expected b-arch, got %+v", gotArchivedOnly)
+	}
+}
+
+func TestLastClosedIgnoresLaterRename(t *testing.T) {
+	tasks := []*state.Task{
+		{ID: "renamed", Status: state.TaskStatusClosed, ClosedAt: time.Unix(1, 0), UpdatedAt: time.Unix(4, 0), Panes: []state.TaskPane{{Lead: true}}},
+		{ID: "empty", Status: state.TaskStatusClosed, ClosedAt: time.Unix(3, 0)},
+		{ID: "last", Status: state.TaskStatusClosed, ClosedAt: time.Unix(2, 0), Panes: []state.TaskPane{{Lead: true}}},
+	}
+	if got := filterResumableTasks(tasks, "", true); len(got) != 2 || got[0].ID != "last" {
+		t.Fatalf("wrong resume order: %+v", got)
 	}
 }

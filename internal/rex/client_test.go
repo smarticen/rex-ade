@@ -339,6 +339,11 @@ esac
 const floatingViewJSON = `{"revision":4,"session_id":"session:1","label":"demo","active_window_id":"window:1","windows":[{"window_id":"window:1","label":"Main","focused_block_id":"block:1","layers":[{"layer_id":"layer:t1","kind":"tiled","bounds":[0,0,1,1],"layout":{"block_id":"block:1"},"blocks":[{"block_id":"block:1","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host:1"}]},{"layer_id":"layer:f1","kind":"floating","bounds":[0.1,0.1,0.5,0.5],"layout":{},"blocks":[{"block_id":"block:20","label":"@lead","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host:1"}]}]},{"window_id":"window:2","label":"Second","focused_block_id":"block:2","layers":[{"layer_id":"layer:f2","kind":"floating","state":"minimized","bounds":[0.2,0.2,0.6,0.6],"layout":{},"blocks":[{"block_id":"block:30","label":"@dev","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host:1"}]}]}]}`
 
 func TestCLIFloatingLayerAndBlockCwd(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("REX_BIN", "")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("REX_ADE_LANG", "")
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX fixture")
 	}
@@ -722,7 +727,10 @@ func TestMockFloatingLayerHelpers(t *testing.T) {
 	if err := mc.SetLayerState("session:other", layer2.ID, "normal", false); err == nil {
 		t.Fatal("expected SetLayerState error for wrong session")
 	}
-	if cwd, err := mc.BlockCwd(block1.ID); err != nil || cwd != "" {
+	if cwd, err := mc.BlockCwd(block1.ID); err != nil || cwd != "/repo" {
+		t.Fatalf("BlockCwd() = (%q, %v), want /repo", cwd, err)
+	}
+	if cwd, err := mc.BlockCwd(layer2.BlockIDs[0]); err != nil || cwd != "" {
 		t.Fatalf("BlockCwd() = (%q, %v), want empty nil", cwd, err)
 	}
 	mc.BlockCwds[block1.ID] = "/repo/app"

@@ -10,14 +10,19 @@ NO_REX_CONFIG=0
 DRY_RUN=0
 UNINSTALL=0
 TMP_DIR=""
+TMP_BIN=""
+TMP_CONFIG=""
 MARKER="# added by rex-ade"
 
 cleanup() {
+  if [ -n "$TMP_BIN" ]; then rm -f "$TMP_BIN"; fi
+  if [ -n "$TMP_CONFIG" ]; then rm -f "$TMP_CONFIG"; fi
   if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 usage() {
   cat <<'EOF'
@@ -101,22 +106,65 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-remove_marker_line() {
+case "$PREFIX" in
+  /*) ;;
+  *) PREFIX="$PWD/$PREFIX" ;;
+esac
+case "$PREFIX" in
+  *:*|*'
+'*) die "invalid PATH directory" ;;
+esac
+# Keep shell metacharacters in a custom prefix literal in the profile.
+escaped_prefix="$(printf '%s' "$PREFIX" | sed 's/["\\$`]/\\&/g')"
+path_entry="export PATH=\"$escaped_prefix:\$PATH\" $MARKER"
+fish_entry="fish_add_path \"$escaped_prefix\" $MARKER"
+
+# Match the exact generated entries. Keep hand-written requires, custom
+# shortcuts, other installers' entries and dotfile symlinks intact.
+remove_managed_lines() {
   rc_file="$1"
-  if [ ! -f "$rc_file" ]; then
-    return 0
-  fi
-  if ! grep -Fq "$MARKER" "$rc_file"; then
-    return 0
+  kind="$2"
+  [ -f "$rc_file" ] || return 0
+  if [ "$kind" = "rex" ]; then
+    grep -Fq -- "-- Added by rex-ade setup" "$rc_file" || return 0
+  else
+    grep -Fq "$MARKER" "$rc_file" || return 0
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    say "[dry-run] Would remove rex-ade PATH entry from $rc_file"
+    say "[dry-run] Check $rc_file for generated entries"
     return 0
   fi
-  tmp_rc="${rc_file}.rex-ade.tmp"
-  grep -Fv "$MARKER" "$rc_file" > "$tmp_rc" || true
-  mv "$tmp_rc" "$rc_file"
-  say "Removed PATH entry from $rc_file"
+  if [ -L "$rc_file" ]; then
+    if ! command -v realpath >/dev/null 2>&1; then
+      say "Preserved linked file $rc_file (realpath unavailable)"
+      return 0
+    fi
+    rc_file="$(realpath "$rc_file")"
+  fi
+  TMP_CONFIG="$(mktemp "$rc_file.rex-ade.XXXXXXXX")"
+  cp -p "$rc_file" "$TMP_CONFIG"
+  ADE_PATH_LINE="$path_entry" ADE_FISH_LINE="$fish_entry" awk -v kind="$kind" '
+    { text = $0; sub(/\r$/, "", text) }
+    kind == "path" {
+      if (text != ENVIRON["ADE_PATH_LINE"] && text != ENVIRON["ADE_FISH_LINE"]) print
+      next
+    }
+    saved != "" {
+      if (text == "require(\"plugins.rex-ade\").setup({})") { saved = ""; next }
+      print saved
+      saved = ""
+    }
+    text == "-- Added by rex-ade setup" { saved = $0; next }
+    { print }
+    END { if (saved != "") print saved }
+  ' "$rc_file" > "$TMP_CONFIG"
+  if cmp -s "$rc_file" "$TMP_CONFIG"; then
+    rm -f "$TMP_CONFIG"
+  else
+    mv "$TMP_CONFIG" "$rc_file"
+    say "Removed generated entries from $rc_file"
+  fi
+  TMP_CONFIG=""
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
@@ -133,21 +181,33 @@ if [ "$UNINSTALL" -eq 1 ]; then
       say "Removed $BIN_PATH"
     fi
   fi
-  if [ -d "$PLUGIN_DIR" ]; then
+  if [ "$NO_REX_CONFIG" -eq 0 ]; then
+    remove_managed_lines "$XDG_CFG/rex/init.lua" rex
+  fi
+  if [ -d "$PLUGIN_DIR" ] && [ ! -L "$PLUGIN_DIR" ] && [ ! -L "$PLUGIN_DIR/lua" ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
-      say "[dry-run] Would remove $PLUGIN_DIR"
+      say "[dry-run] Would remove installed plugin files from $PLUGIN_DIR"
     else
-      rm -rf "$PLUGIN_DIR"
-      say "Removed $PLUGIN_DIR"
+      rm -f "$PLUGIN_DIR/init.lua" "$PLUGIN_DIR/lua/actions.lua" "$PLUGIN_DIR/lua/switcher.lua"
+      rmdir "$PLUGIN_DIR/lua" "$PLUGIN_DIR" 2>/dev/null || true
+      say "Removed installed plugin files from $PLUGIN_DIR"
     fi
   fi
-  for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile" "$XDG_CFG/fish/config.fish"; do
-    remove_marker_line "$rc"
-  done
+  if [ "$NO_PATH" -eq 0 ]; then
+    for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile" "$XDG_CFG/fish/config.fish"; do
+      remove_managed_lines "$rc" path
+    done
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "[dry-run] No changes made."
+    exit 0
+  fi
   say "Uninstall complete."
-  say "User config/team files preserved in: $XDG_CFG/rex-ade"
-  say "Local state/messages preserved in: $XDG_ST/rex-ade"
-  say "If you no longer use the plugin, remove 'require(\"plugins.rex-ade\").setup({})' from $XDG_CFG/rex/init.lua."
+  say "User config/team files preserved in: ${REX_ADE_CONFIG_DIR:-$XDG_CFG/rex-ade}"
+  say "Local state/messages preserved in: ${REX_ADE_STATE_DIR:-$XDG_ST/rex-ade}"
+  if grep -Fq "plugins.rex-ade" "$XDG_CFG/rex/init.lua" 2>/dev/null; then
+    say "Check the remaining manual plugin reference in $XDG_CFG/rex/init.lua."
+  fi
   exit 0
 fi
 
@@ -246,11 +306,11 @@ ensure_path_entry() {
   rc_file="$(detect_shell_rc)"
   sh_name="$(basename -- "${SHELL:-sh}")"
   if [ "$sh_name" = "fish" ]; then
-    line="fish_add_path \"$PREFIX\" $MARKER"
+    line="$fish_entry"
   else
-    line="export PATH=\"$PREFIX:\$PATH\" $MARKER"
+    line="$path_entry"
   fi
-  if [ -f "$rc_file" ] && grep -Fq "$MARKER" "$rc_file" && grep -Fq "$PREFIX" "$rc_file"; then
+  if [ -f "$rc_file" ] && grep -Fxq "$line" "$rc_file"; then
     return 0
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -262,12 +322,12 @@ ensure_path_entry() {
     printf '\n%s\n' "$line"
   } >> "$rc_file"
   say "Added $PREFIX to PATH in $rc_file"
-  say "Open a new shell or run: export PATH=\"$PREFIX:\$PATH\""
+  say "Open a new shell or run: $line"
 }
 
 SCRIPT_DIR=""
 if [ -f "$0" ]; then
-  SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+  SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
 fi
 
 LOCAL_CHECKOUT=0
@@ -334,7 +394,7 @@ else
 
   if [ -z "$BUILT_BIN" ]; then
     if ! command -v go >/dev/null 2>&1; then
-      die "no prebuilt release was downloaded and 'go' is not installed on PATH. Install Go 1.19+ or specify a published --version tag."
+      die "no prebuilt release was downloaded and 'go' is not installed on PATH. Install Go 1.27.5 or specify a published --version tag."
     fi
     SRC_DIR=""
     SRC_TAR="$TMP_DIR/src.tar.gz"
@@ -363,9 +423,12 @@ else
 fi
 
 mkdir -p "$PREFIX"
-cp "$BUILT_BIN" "$PREFIX/rex-ade.tmp"
-chmod 755 "$PREFIX/rex-ade.tmp"
-mv "$PREFIX/rex-ade.tmp" "$PREFIX/rex-ade"
+[ ! -d "$PREFIX/rex-ade" ] || die "$PREFIX/rex-ade is a directory"
+TMP_BIN="$(mktemp "$PREFIX/.rex-ade.XXXXXXXX")"
+cp "$BUILT_BIN" "$TMP_BIN"
+chmod 755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$PREFIX/rex-ade"
+TMP_BIN=""
 say "Installed rex-ade to $PREFIX/rex-ade"
 
 if [ "$NO_REX_CONFIG" -eq 1 ]; then

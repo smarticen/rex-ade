@@ -2,13 +2,14 @@ package mailbox
 
 import (
 	"errors"
-	"github.com/smarticen/rex-ade/internal/config"
-	"github.com/smarticen/rex-ade/internal/rex"
-	"github.com/smarticen/rex-ade/internal/state"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/smarticen/rex-ade/internal/config"
+	"github.com/smarticen/rex-ade/internal/rex"
+	"github.com/smarticen/rex-ade/internal/state"
 )
 
 func setupQueue(testingContext *testing.T) (*Manager, *rex.MockClient) {
@@ -44,18 +45,20 @@ func TestFIFOAndConcurrentFlush(testingContext *testing.T) {
 	if err != nil || second.Delivered || len(client.Sent["worker"]) != 1 || !strings.Contains(client.Sent["worker"][0], "one") {
 		testingContext.Fatalf("wrong order %v %v", second, err)
 	}
-	if _, err := manager.Event("worker", rex.StatusWorking); err != nil {
+	block.ProgramStatus = rex.StatusWorking
+	client.Blocks["worker"] = block
+	if _, err := manager.Flush("worker"); err != nil {
 		testingContext.Fatal(err)
 	}
+	block.ProgramStatus = rex.StatusDone
+	client.Blocks["worker"] = block
 	var group sync.WaitGroup
-	for index := 0; index < 12; index++ {
-		group.Add(1)
-		go func() {
-			defer group.Done()
+	for range 12 {
+		group.Go(func() {
 			if _, err := manager.Flush("worker"); err != nil {
 				testingContext.Error(err)
 			}
-		}()
+		})
 	}
 	group.Wait()
 	if len(client.Sent["worker"]) != 2 {
@@ -119,5 +122,29 @@ func TestNewTurnUnblocksDelivery(testingContext *testing.T) {
 	client.Blocks[block.ID] = block
 	if pending, err := manager.Drain(block.ID); err != nil || pending || len(client.Sent[block.ID]) != 2 {
 		testingContext.Fatal(pending, err)
+	}
+}
+
+func TestLegacySlugMessageSurvivesUpgrade(t *testing.T) {
+	m, c := setupQueue(t)
+	if err := state.Update(m.Paths.StateDir, func(reg *state.Registry) error {
+		a := reg.Agents["worker"]
+		a.Lead, a.Task = true, "demo"
+		reg.Messages = []Message{{
+			ID: "legacy", ToBlock: a.Block, ToAlias: a.Alias, FromAlias: "user",
+			TaskID: a.Task, Status: "queued", Body: "before upgrade",
+		}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b := c.Blocks["worker"]
+	b.ProgramStatus = rex.StatusIdle
+	c.Blocks[b.ID] = b
+	if n, err := m.Flush(b.ID); err != nil || n != 1 {
+		t.Fatalf("old queue not delivered: %d, %v", n, err)
+	}
+	if n, err := m.Flush(b.ID); err != nil || n != 0 || len(c.Sent[b.ID]) != 1 {
+		t.Fatalf("replayed on reopen: %d, %v, %v", n, err, c.Sent)
 	}
 }
