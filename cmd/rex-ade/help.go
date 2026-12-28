@@ -110,7 +110,7 @@ Usage:
   rex-ade resume [task] [--here|--new-tab] [--last] [--all] [--fresh] [--all-panes] [--table]  Restore a closed task layout and agent chat sessions
   rex-ade tasks [--here] [--all] [--status active|closed|archived] [--json] [--table]  Open the floating manager or list managed tasks
   rex-ade manage [--tab tasks|projects] [--scope all|active|closed|here] [--inside]  Open the project tree in this Rex window
-  rex-ade board [--team-file FILE] [--once] [--json] [--no-color]  Show live repos, tab members, and effective team.md workflow (session > project)
+  rex-ade board [--sidebar] [--team-file FILE] [--once] [--json] [--no-color]  Show live repos, tab members, and effective team.md workflow (session > project)
   rex-ade delegate @role "assignment"           Run one worker and return its report
   rex-ade open [dir]                            Open or focus project session (single-repo or multi-repo workspace)
   rex-ade task new <name> [--worktree]          Open a task tab (reusing project team.md if present) and launch the lead agent

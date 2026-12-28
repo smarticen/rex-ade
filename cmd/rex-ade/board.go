@@ -21,6 +21,7 @@ func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry
 	blockID := fs.String("block", "", "Rex block ID providing session/window/cwd defaults")
 	root := fs.String("root", "", "project root directory")
 	teamFile := fs.String("team-file", "", "optional explicit team.md path")
+	sidebar := fs.Bool("sidebar", false, "use the compact, single-column layout")
 	once := fs.Bool("once", false, "render once and exit")
 	asJSON := fs.Bool("json", false, "output snapshot as JSON")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
@@ -67,6 +68,7 @@ func cmdBoard(client rex.Client, paths config.Paths, reg *config.HarnessRegistry
 		},
 		Out:      os.Stdout,
 		Once:     *once,
+		Sidebar:  *sidebar,
 		JSON:     *asJSON,
 		NoColor:  *noColor,
 		Width:    *width,

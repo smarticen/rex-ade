@@ -96,7 +96,7 @@ func (s *Scheduler) spawnBoardBlock(sessionID, windowID, anchorID string, ratio 
 	}
 	boardEnv := maps.Clone(env)
 	terminal.ForwardTheme(boardEnv)
-	boardCmd := []string{binary, "board", "--session", sessionID, "--window", windowID, "--root", root}
+	boardCmd := []string{binary, "board", "--sidebar", "--session", sessionID, "--window", windowID, "--root", root}
 	if pinTeamFile != "" {
 		boardCmd = append(boardCmd, "--team-file", pinTeamFile)
 	}

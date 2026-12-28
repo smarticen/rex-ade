@@ -17,6 +17,7 @@ type RunOptions struct {
 	In       *os.File
 	Out      io.Writer
 	Once     bool
+	Sidebar  bool
 	JSON     bool
 	NoColor  bool
 	Width    int
@@ -39,7 +40,7 @@ func Run(parent context.Context, opts RunOptions) error {
 	}
 	out, _ := opts.Out.(*os.File)
 	tty := terminal.IsTerminal(out)
-	r := RenderOptions{Width: opts.Width, Height: opts.Height, Color: tty && !opts.NoColor && terminal.ColorEnabled()}
+	r := RenderOptions{Sidebar: opts.Sidebar, Width: opts.Width, Height: opts.Height, Color: tty && !opts.NoColor && terminal.ColorEnabled()}
 	if !opts.Once && !opts.JSON && tty && terminal.IsInteractive(opts.In) {
 		screen, err := terminal.Open(opts.In, out)
 		if err != nil {
@@ -47,6 +48,9 @@ func Run(parent context.Context, opts RunOptions) error {
 		}
 		defer screen.Close()
 		opts.Collect.Sync = true
+		if opts.Sidebar {
+			go settleSidebar(ctx, opts.Collect)
+		}
 		return serve(ctx, opts, screen.Events, func(v *viewport) error {
 			w, h := screen.Size()
 			if opts.Width > 0 && opts.Width < w {

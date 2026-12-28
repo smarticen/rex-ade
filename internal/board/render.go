@@ -11,6 +11,7 @@ import (
 type RenderOptions struct {
 	Width, Height int
 	Color         bool
+	Sidebar       bool
 }
 
 // Only the painted member column is a focus target. A message next to a
@@ -166,7 +167,7 @@ func (r RenderOptions) heading(title, meta string) row {
 func (r RenderOptions) body(s Snapshot, selected string, page int) []row {
 	repos := len(s.Repos) > 1 || len(s.Repos) == 1 && s.Repos[0].Name != s.ProjectName
 	messages, workflow := len(s.Recent) > 0, len(s.Workflow) > 0
-	wide := r.Width >= 68 && (messages || workflow || repos)
+	wide := !r.Sidebar && r.Width >= 68 && (messages || workflow || repos)
 	left, right := r, r
 	if wide {
 		left.Width = min((r.Width-3)/2, 55)

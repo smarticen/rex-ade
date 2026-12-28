@@ -165,7 +165,8 @@ func (v *viewport) draw(r RenderOptions) string {
 		y = 1
 	}
 	lines := make([]string, r.Height)
-	inner := RenderOptions{Width: r.Width - 2*x, Height: r.Height - 2*y, Color: r.Color}
+	inner := r
+	inner.Width, inner.Height = r.Width-2*x, r.Height-2*y
 	content := v.layout(inner)
 	if v.menu != nil {
 		panelWidth := min(48, inner.Width)

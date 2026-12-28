@@ -97,7 +97,7 @@ func (r RenderOptions) member(m MemberStatus, selected string, details bool) []r
 		available -= terminal.Width(right) + 1
 	}
 	name := plain.style(tone, terminal.Truncate(alias, available))
-	tags := memberTags(m)
+	tags := r.memberTags(m)
 	inline, rest := fitTags(tags, available-terminal.Width(alias)-3)
 	if inline != "" {
 		name += plain.style(terminal.Muted, "  "+inline)
@@ -123,7 +123,7 @@ func (r RenderOptions) member(m MemberStatus, selected string, details bool) []r
 	return rows
 }
 
-func memberTags(m MemberStatus) []string {
+func (r RenderOptions) memberTags(m MemberStatus) []string {
 	var tags []string
 	add := func(value string) {
 		item := displayText(value)
@@ -149,7 +149,9 @@ func memberTags(m MemberStatus) []string {
 	if m.Repo != "." {
 		add(m.Repo)
 	}
-	add(m.Role)
+	if !r.Sidebar {
+		add(m.Role)
+	}
 	return tags
 }
 
@@ -218,7 +220,10 @@ func (r RenderOptions) workflow(s Snapshot, details bool) []row {
 			tone = terminal.Muted
 		}
 		line := prefix + r.style(tone, route(edge.From, edge.To, edge.Bidirectional, r.Width-2))
-		label := displayText(edge.Label)
+		label := ""
+		if !r.Sidebar {
+			label = displayText(edge.Label)
+		}
 		if label != "" && terminal.Width(line+label)+2 <= r.Width {
 			line = splitLine(line, r.style(terminal.Muted, label), r.Width)
 			label = ""

@@ -109,10 +109,11 @@ require("plugins.rex-ade").setup({
 
 ![Rex 工作流的成员、消息和阻塞状态](assets/workflow.png)
 
-侧栏顶部显示项目和任务。宽屏并排展示成员和消息，阻塞和待发状态在成员行显示。点击成员即可聚焦，也可按 `j` / `k` 或方向键选择，再按回车。`Tab` / `Shift+Tab` 在分区间移动，滚轮或翻页键滚动。`m` 打开项目树，`?` 查看操作，`r` 刷新，`q` / `Esc` 退出。配置和状态文件变化会合并刷新，默认每三秒核对一次 Rex。
+侧栏按单列显示项目和任务、成员、消息、工作流和仓库。成员行保留阻塞和待发状态。单独打开的工作流在宽屏下可并排显示成员和消息，并保留职责和流程说明。点击成员即可聚焦，也可按 `j` / `k` 或方向键选择，再按回车。`Tab` / `Shift+Tab` 在分区间移动，滚轮或翻页键滚动。`m` 打开项目树，`?` 查看操作，`r` 刷新，`q` / `Esc` 退出。配置和状态文件变化会合并刷新，默认每三秒核对一次 Rex。
 
 ```sh
 rex-ade board --once --no-color
+rex-ade board --once --sidebar --width 32 --no-color
 rex-ade board --once --json
 rex-ade board --interval 5s
 rex-ade status --block "$REX_BLOCK" --json

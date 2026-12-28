@@ -112,7 +112,7 @@ func TestStartInManualTabs(testingContext *testing.T) {
 	if leadReq.Env["REX_ADE_TEAM_FILE"] != projectTeamFile || projectTeamFile == "" || taskTeamFile == "" || projectTeamFile == taskTeamFile || leadReq.Env["REX_ADE_TEAM_SCOPE"] != "project" {
 		testingContext.Fatalf("unexpected team env vars on blank start: %+v", leadReq.Env)
 	}
-	if boardReq.Direction != "left" || boardReq.Ratio != 16 || boardReq.AnchorBlock != started[0].ID || boardReq.Focus || boardReq.Label != "workflow" || len(boardReq.Command) < 2 || boardReq.Command[1] != "board" || strings.Contains(strings.Join(boardReq.Command, " "), "--team-file") {
+	if boardReq.Direction != "left" || boardReq.Ratio != 16 || boardReq.AnchorBlock != started[0].ID || boardReq.Focus || boardReq.Label != "workflow" || len(boardReq.Command) < 2 || boardReq.Command[1] != "board" || !strings.Contains(strings.Join(boardReq.Command, " "), "board --sidebar ") || strings.Contains(strings.Join(boardReq.Command, " "), "--team-file") {
 		testingContext.Fatalf("unexpected board split request (should resolve dynamically without --team-file): %+v", boardReq)
 	}
 	if _, exists := client.Blocks[anchor.ID]; exists {
